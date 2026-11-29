@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import QRCode from 'qrcode'
 import {
   api,
   type AdminTeamPortalActionResp,
@@ -68,6 +69,14 @@ function formatKeyBudgets(v: VKeyRow): Array<{ label: string; amount: string }> 
   return out
 }
 
+function formatSecretGroups(secret: string): string {
+  return secret
+    .replace(/\s+/g, '')
+    .toUpperCase()
+    .replace(/(.{4})/g, '$1 ')
+    .trim()
+}
+
 export default function VKeys({
   onError,
   onNotify,
@@ -101,11 +110,14 @@ export default function VKeys({
   const [portalBusy, setPortalBusy] = useState(false)
   const [portalIssued, setPortalIssued] = useState<{
     teamName: string
-    password: string
-    isReset: boolean
-    totpEnabled: boolean
+    kind: 'enable' | 'reset_password' | 'reset_totp'
+    password?: string
+    totpSecret?: string
+    otpauthURI?: string
   } | null>(null)
+  const [portalQRDataUrl, setPortalQRDataUrl] = useState('')
   const [portalPwdCopied, setPortalPwdCopied] = useState(false)
+  const [portalSecretCopied, setPortalSecretCopied] = useState(false)
 
   // 右侧抽屉：签发虚拟 Key（必须归属团队，四维预算可单项或组合填）
   const [createOpen, setCreateOpen] = useState(false)
@@ -184,6 +196,29 @@ export default function VKeys({
     [teams, editingTeam],
   )
 
+  useEffect(() => {
+    const uri = portalIssued?.otpauthURI
+    if (!uri) {
+      setPortalQRDataUrl('')
+      return
+    }
+    let cancelled = false
+    QRCode.toDataURL(uri, {
+      width: 204,
+      margin: 2,
+      color: { dark: '#1C1C21', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setPortalQRDataUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setPortalQRDataUrl('')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [portalIssued?.otpauthURI])
+
   async function portalEnable(teamNameTarget: string) {
     setPortalBusy(true)
     try {
@@ -192,11 +227,13 @@ export default function VKeys({
       })
       setPortalIssued({
         teamName: teamNameTarget,
+        kind: 'enable',
         password: res.password ?? '',
-        isReset: false,
-        totpEnabled: res.portal.totp_enabled,
+        totpSecret: res.totp_secret ?? '',
+        otpauthURI: res.otpauth_uri ?? '',
       })
       setPortalPwdCopied(false)
+      setPortalSecretCopied(false)
       await load()
     } catch (e) {
       onError(e)
@@ -215,9 +252,8 @@ export default function VKeys({
       )
       setPortalIssued({
         teamName: teamNameTarget,
+        kind: 'reset_password',
         password: res.password ?? '',
-        isReset: true,
-        totpEnabled: res.portal.totp_enabled,
       })
       setPortalPwdCopied(false)
       await load()
@@ -231,10 +267,16 @@ export default function VKeys({
   async function portalResetTOTP(teamNameTarget: string) {
     setPortalBusy(true)
     try {
-      await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/reset-totp', {
+      const res = await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/reset-totp', {
         team_name: teamNameTarget,
       })
-      onNotify(`已重置 ${teamNameTarget} 的 OTP，下次登录需重新扫码绑定`)
+      setPortalIssued({
+        teamName: teamNameTarget,
+        kind: 'reset_totp',
+        totpSecret: res.totp_secret ?? '',
+        otpauthURI: res.otpauth_uri ?? '',
+      })
+      setPortalSecretCopied(false)
       await load()
     } catch (e) {
       onError(e)
@@ -706,20 +748,8 @@ export default function VKeys({
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         {t.portal?.configured && (
-                          <Badge
-                            tone={
-                              !t.portal.enabled
-                                ? 'destructive'
-                                : t.portal.totp_enabled
-                                  ? 'success'
-                                  : 'warning'
-                            }
-                          >
-                            {!t.portal.enabled
-                              ? '门户停用'
-                              : t.portal.totp_enabled
-                                ? '门户已绑 OTP'
-                                : '待绑 OTP'}
+                          <Badge tone={t.portal.enabled ? 'success' : 'destructive'}>
+                            {t.portal.enabled ? '门户已启用' : '门户停用'}
                           </Badge>
                         )}
                         <Badge tone={isEditingThis ? 'primary' : 'outline'}>
@@ -1150,20 +1180,8 @@ export default function VKeys({
                   <span>公网门户登录（团队名 + 密码 + OTP）</span>
                 </span>
                 {liveEditingTeam.portal?.configured && (
-                  <Badge
-                    tone={
-                      !liveEditingTeam.portal.enabled
-                        ? 'destructive'
-                        : liveEditingTeam.portal.totp_enabled
-                          ? 'success'
-                          : 'warning'
-                    }
-                  >
-                    {!liveEditingTeam.portal.enabled
-                      ? '已停用'
-                      : liveEditingTeam.portal.totp_enabled
-                        ? '已绑定 OTP'
-                        : '待首次扫码绑定 OTP'}
+                  <Badge tone={liveEditingTeam.portal.enabled ? 'success' : 'destructive'}>
+                    {liveEditingTeam.portal.enabled ? '已启用（强制 OTP）' : '已停用'}
                   </Badge>
                 )}
               </div>
@@ -1172,7 +1190,7 @@ export default function VKeys({
                 {!liveEditingTeam.portal?.configured ? (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[var(--e-muted)]">
-                      开通后，团队负责人可在公网门户凭「团队名 + 密码 + OTP」管理本团队 Key 与查看用量（看不到其他团队与 Providers）。
+                      开通后立即生成初始密码与 OTP 二维码，由你交付给团队负责人导入验证器；团队不可自行改密或解绑 OTP。
                     </p>
                     <Button
                       size="sm"
@@ -1180,7 +1198,7 @@ export default function VKeys({
                       onClick={() => portalEnable(liveEditingTeam.name)}
                     >
                       <IconShield size={14} />
-                      <span>{portalBusy ? '开通中…' : '开通门户并生成初始密码'}</span>
+                      <span>{portalBusy ? '开通中…' : '开通门户并生成密码与 OTP'}</span>
                     </Button>
                   </div>
                 ) : (
@@ -1540,17 +1558,23 @@ export default function VKeys({
         </p>
       </Dialog>
 
-      {/* 一次性门户初始密码展示弹窗 */}
+      {/* 一次性门户凭据（密码与 OTP 二维码）交付弹窗 */}
       <Dialog
         open={Boolean(portalIssued)}
-        title={portalIssued?.isReset ? '团队门户密码已重置' : '团队公网门户已开通'}
-        description="明文密码仅展示这一次，请通过安全渠道发给该团队负责人。"
+        title={
+          portalIssued?.kind === 'reset_password'
+            ? '团队门户密码已重置'
+            : portalIssued?.kind === 'reset_totp'
+              ? '团队 OTP 密钥已重置'
+              : '团队公网门户已开通'
+        }
+        description="敏感凭据仅展示这一次，请通过安全渠道交付给该团队负责人（历史会话已全部吊销）。"
         maxWidth="max-w-md"
         onClose={() => setPortalIssued(null)}
-        footer={<Button onClick={() => setPortalIssued(null)}>我已保存</Button>}
+        footer={<Button onClick={() => setPortalIssued(null)}>我已交付保存</Button>}
       >
         {portalIssued && (
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3.5">
             <div className="rounded-md border border-[var(--e-border)] bg-[var(--e-bg)] p-3 text-[13px]">
               <div className="flex items-center justify-between">
                 <span className="text-[var(--e-muted)]">登录团队名</span>
@@ -1558,31 +1582,81 @@ export default function VKeys({
                   {portalIssued.teamName}
                 </span>
               </div>
-              <div className="mt-2 border-t border-[var(--e-border)] pt-2">
-                <div className="text-[11.5px] text-[var(--e-muted)]">初始 / 新密码（仅显示一次）</div>
-                <div className="mt-1 font-mono text-[15px] font-bold tracking-wide text-[var(--e-primary)] select-all">
-                  {portalIssued.password}
+              {portalIssued.password && (
+                <div className="mt-2 border-t border-[var(--e-border)] pt-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] text-[var(--e-muted)]">
+                      登录密码（仅显示一次）
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11.5px]"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(
+                          `团队名: ${portalIssued.teamName}\n密码: ${portalIssued.password}`,
+                        )
+                        setPortalPwdCopied(true)
+                        setTimeout(() => setPortalPwdCopied(false), 1800)
+                      }}
+                    >
+                      {portalPwdCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{portalPwdCopied ? '已复制' : '复制账号密码'}</span>
+                    </Button>
+                  </div>
+                  <div className="mt-1 font-mono text-[15px] font-bold tracking-wide text-[var(--e-primary)] select-all">
+                    {portalIssued.password}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {portalIssued.totpSecret && (
+              <div className="flex flex-col items-center gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
+                <div className="text-center text-[12px] text-[var(--e-muted)]">
+                  请团队负责人用 Google Authenticator / Apple 密码 / 1Password 扫描下方二维码
+                </div>
+                <div className="rounded-lg border border-[var(--e-border)] bg-white p-2">
+                  {portalQRDataUrl ? (
+                    <img
+                      src={portalQRDataUrl}
+                      alt="团队 OTP 二维码"
+                      width={188}
+                      height={188}
+                      className="block h-[188px] w-[188px]"
+                    />
+                  ) : (
+                    <div className="flex h-[188px] w-[188px] items-center justify-center text-[12px] text-neutral-500">
+                      二维码生成中…
+                    </div>
+                  )}
+                </div>
+                <div className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--e-muted)]">手动输入密钥（Base32）</div>
+                    <div className="break-all font-mono text-[12px] font-semibold leading-snug text-[var(--e-text)] select-all">
+                      {formatSecretGroups(portalIssued.totpSecret)}
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(portalIssued.totpSecret ?? '')
+                      setPortalSecretCopied(true)
+                      setTimeout(() => setPortalSecretCopied(false), 1800)
+                    }}
+                  >
+                    {portalSecretCopied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                    <span>{portalSecretCopied ? '已复制' : '复制'}</span>
+                  </Button>
                 </div>
               </div>
-            </div>
-            <p className="text-[12.5px] text-[var(--e-muted)]">
-              {portalIssued.totpEnabled
-                ? '该团队已绑定 OTP，历史会话已全部吊销；下次登录需使用新密码 + 原有 6 位动态码。'
-                : '对方首次在公网门户输入团队名与该密码后，页面将自动弹出二维码引导其绑定验证器（OTP）。'}
+            )}
+
+            <p className="text-[12px] text-[var(--e-muted)]">
+              公网门户登录强制校验「团队名 + 密码 + 6 位 OTP」，团队无法自行修改密码或重置 OTP。
             </p>
-            <Button
-              variant="outline"
-              onClick={() => {
-                navigator.clipboard?.writeText(
-                  `团队名: ${portalIssued.teamName}\n密码: ${portalIssued.password}`,
-                )
-                setPortalPwdCopied(true)
-                setTimeout(() => setPortalPwdCopied(false), 1800)
-              }}
-            >
-              {portalPwdCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-              <span>{portalPwdCopied ? '已复制登录凭据' : '复制团队名与密码'}</span>
-            </Button>
           </div>
         )}
       </Dialog>

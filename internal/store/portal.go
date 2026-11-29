@@ -44,32 +44,33 @@ type TeamPortalAccount struct {
 }
 
 // EnableTeamPortal 为指定团队开通（或重新签发）公网门户登录账号。
-// 若 customPassword 为空则自动生成高熵初始密码；若尚无 TOTP 密钥则生成新密钥并标记为待首次绑定。
-// 操作会吊销该团队的全部已有会话，返回的明文密码仅展示这一次。
-func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword string) (string, TeamPortalStatus, error) {
+// 若 customPassword 为空则自动生成高熵初始密码；若尚无 TOTP 密钥则立即生成并激活（totp_enabled=1），
+// 返回明文初始密码与 Base32 TOTP 密钥供超管当面/安全渠道交付给团队扫码绑定。
+// 操作会吊销该团队的全部已有会话。
+func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword string) (string, string, TeamPortalStatus, error) {
 	team, err := s.GetTeamByName(ctx, teamName)
 	if err != nil {
-		return "", TeamPortalStatus{}, err
+		return "", "", TeamPortalStatus{}, err
 	}
 	plainPwd := strings.TrimSpace(customPassword)
 	if plainPwd == "" {
 		plainPwd, err = GeneratePortalPassword()
 		if err != nil {
-			return "", TeamPortalStatus{}, err
+			return "", "", TeamPortalStatus{}, err
 		}
 	}
 	pwdHash, err := HashPassword(plainPwd)
 	if err != nil {
-		return "", TeamPortalStatus{}, err
+		return "", "", TeamPortalStatus{}, err
 	}
 	now := time.Now().UnixMilli()
+	var plainSecret string
 
 	err = s.WithinTx(ctx, func(tx *Store) error {
 		var existingSecret string
-		var existingTOTPEnabled int
 		err := tx.q.QueryRowContext(ctx,
-			`SELECT totp_secret, totp_enabled FROM team_portal_accounts WHERE team_id = ?`,
-			team.ID).Scan(&existingSecret, &existingTOTPEnabled)
+			`SELECT totp_secret FROM team_portal_accounts WHERE team_id = ?`,
+			team.ID).Scan(&existingSecret)
 		if errors.Is(err, sql.ErrNoRows) {
 			rawSecret, gerr := GenerateTOTPSecret()
 			if gerr != nil {
@@ -79,10 +80,11 @@ func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword s
 			if eerr != nil {
 				return eerr
 			}
+			plainSecret = rawSecret
 			_, ierr := tx.q.ExecContext(ctx, `
 				INSERT INTO team_portal_accounts (
 					team_id, password_hash, totp_secret, totp_enabled, last_totp_step, enabled, created_at, updated_at
-				) VALUES (?, ?, ?, 0, 0, 1, ?, ?)`,
+				) VALUES (?, ?, ?, 1, 0, 1, ?, ?)`,
 				team.ID, pwdHash, storedSecret, now, now)
 			if ierr != nil {
 				return fmt.Errorf("创建团队门户账号: %w", ierr)
@@ -90,9 +92,7 @@ func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword s
 		} else if err != nil {
 			return fmt.Errorf("查询团队门户账号: %w", err)
 		} else {
-			// 已存在账号：更新密码并确保启用；若缺少 TOTP 密钥则补发
 			storedSecret := existingSecret
-			totpEnabled := existingTOTPEnabled
 			if strings.TrimSpace(storedSecret) == "" {
 				rawSecret, gerr := GenerateTOTPSecret()
 				if gerr != nil {
@@ -102,13 +102,19 @@ func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword s
 				if err != nil {
 					return err
 				}
-				totpEnabled = 0
+				plainSecret = rawSecret
+			} else {
+				dec, derr := tx.decryptSecret(storedSecret)
+				if derr != nil {
+					return derr
+				}
+				plainSecret = dec
 			}
 			_, uerr := tx.q.ExecContext(ctx, `
 				UPDATE team_portal_accounts
-				SET password_hash = ?, totp_secret = ?, totp_enabled = ?, enabled = 1, updated_at = ?
+				SET password_hash = ?, totp_secret = ?, totp_enabled = 1, enabled = 1, updated_at = ?
 				WHERE team_id = ?`,
-				pwdHash, storedSecret, totpEnabled, now, team.ID)
+				pwdHash, storedSecret, now, team.ID)
 			if uerr != nil {
 				return fmt.Errorf("更新团队门户账号: %w", uerr)
 			}
@@ -117,10 +123,10 @@ func (s *Store) EnableTeamPortal(ctx context.Context, teamName, customPassword s
 		return derr
 	})
 	if err != nil {
-		return "", TeamPortalStatus{}, err
+		return "", "", TeamPortalStatus{}, err
 	}
 	st, err := s.GetTeamPortalStatus(ctx, team.Name)
-	return plainPwd, st, err
+	return plainPwd, plainSecret, st, err
 }
 
 // ResetTeamPortalPassword 重置团队门户密码（保留已有 TOTP 绑定状态），并吊销该团队全部会话。
@@ -163,61 +169,26 @@ func (s *Store) ResetTeamPortalPassword(ctx context.Context, teamName, customPas
 	return plainPwd, st, err
 }
 
-// ChangeTeamPortalPassword 允许已登录团队自助修改密码，并吊销除当前会话外的其余全部会话。
-func (s *Store) ChangeTeamPortalPassword(ctx context.Context, teamID int64, currentPassword, newPassword, keepRawToken string) error {
-	acc, err := s.GetTeamPortalAccountByTeamID(ctx, teamID)
-	if err != nil {
-		return err
-	}
-	if !VerifyPassword(currentPassword, acc.PasswordHash) {
-		return fmt.Errorf("当前密码不正确")
-	}
-	newHash, err := HashPassword(strings.TrimSpace(newPassword))
-	if err != nil {
-		return err
-	}
-	keepHash := ""
-	if keepRawToken != "" {
-		keepHash = hashSessionToken(keepRawToken)
-	}
-	now := time.Now().UnixMilli()
-	return s.WithinTx(ctx, func(tx *Store) error {
-		if _, uerr := tx.q.ExecContext(ctx, `
-			UPDATE team_portal_accounts SET password_hash = ?, updated_at = ? WHERE team_id = ?`,
-			newHash, now, teamID); uerr != nil {
-			return fmt.Errorf("更新门户密码: %w", uerr)
-		}
-		if keepHash != "" {
-			_, derr := tx.q.ExecContext(ctx,
-				`DELETE FROM team_portal_sessions WHERE team_id = ? AND token_hash <> ?`,
-				teamID, keepHash)
-			return derr
-		}
-		_, derr := tx.q.ExecContext(ctx, `DELETE FROM team_portal_sessions WHERE team_id = ?`, teamID)
-		return derr
-	})
-}
-
-// ResetTeamPortalTOTP 为团队重新生成 TOTP 密钥并将 totp_enabled 置 0（下次登录强制重新扫码绑定），
-// 同时吊销该团队全部已有会话。
-func (s *Store) ResetTeamPortalTOTP(ctx context.Context, teamName string) (TeamPortalStatus, error) {
+// ResetTeamPortalTOTP 为团队重新生成 TOTP 密钥并立即生效（totp_enabled=1，last_totp_step 归零），
+// 同时吊销该团队全部已有会话；返回新的 Base32 密钥供超管展示二维码给团队重新扫描。
+func (s *Store) ResetTeamPortalTOTP(ctx context.Context, teamName string) (string, TeamPortalStatus, error) {
 	team, err := s.GetTeamByName(ctx, teamName)
 	if err != nil {
-		return TeamPortalStatus{}, err
+		return "", TeamPortalStatus{}, err
 	}
 	rawSecret, err := GenerateTOTPSecret()
 	if err != nil {
-		return TeamPortalStatus{}, err
+		return "", TeamPortalStatus{}, err
 	}
 	storedSecret, err := s.encryptSecret(rawSecret)
 	if err != nil {
-		return TeamPortalStatus{}, err
+		return "", TeamPortalStatus{}, err
 	}
 	now := time.Now().UnixMilli()
 	err = s.WithinTx(ctx, func(tx *Store) error {
 		res, uerr := tx.q.ExecContext(ctx, `
 			UPDATE team_portal_accounts
-			SET totp_secret = ?, totp_enabled = 0, last_totp_step = 0, updated_at = ?
+			SET totp_secret = ?, totp_enabled = 1, last_totp_step = 0, updated_at = ?
 			WHERE team_id = ?`, storedSecret, now, team.ID)
 		if uerr != nil {
 			return fmt.Errorf("重置团队 TOTP: %w", uerr)
@@ -230,9 +201,10 @@ func (s *Store) ResetTeamPortalTOTP(ctx context.Context, teamName string) (TeamP
 		return derr
 	})
 	if err != nil {
-		return TeamPortalStatus{}, err
+		return "", TeamPortalStatus{}, err
 	}
-	return s.GetTeamPortalStatus(ctx, team.Name)
+	st, err := s.GetTeamPortalStatus(ctx, team.Name)
+	return rawSecret, st, err
 }
 
 // SetTeamPortalEnabled 启用或停用团队门户登录；停用时立即吊销该团队全部活跃会话。
@@ -414,30 +386,13 @@ func (s *Store) GetTeamPortalAccountByTeamID(ctx context.Context, teamID int64) 
 	return s.scanPortalAccount(row)
 }
 
-// ActivateTeamPortalTOTP 在首次登录完成扫码验证后原子激活 TOTP 并记录已消费的时间步。
-func (s *Store) ActivateTeamPortalTOTP(ctx context.Context, teamID int64, step int64) error {
-	now := time.Now().UnixMilli()
-	res, err := s.q.ExecContext(ctx, `
-		UPDATE team_portal_accounts
-		SET totp_enabled = 1, last_totp_step = ?, last_login_at = ?, updated_at = ?
-		WHERE team_id = ? AND enabled = 1`, step, now, now, teamID)
-	if err != nil {
-		return fmt.Errorf("激活团队 TOTP: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrPortalDisabled
-	}
-	return nil
-}
-
 // ConsumeTeamPortalTOTPStep 原子推进 last_totp_step 以防止同一 30s 窗口验证码并发/重复使用。
 func (s *Store) ConsumeTeamPortalTOTPStep(ctx context.Context, teamID int64, step int64) error {
 	now := time.Now().UnixMilli()
 	res, err := s.q.ExecContext(ctx, `
 		UPDATE team_portal_accounts
-		SET last_totp_step = ?, last_login_at = ?
-		WHERE team_id = ? AND enabled = 1 AND totp_enabled = 1 AND last_totp_step < ?`,
+		SET totp_enabled = 1, last_totp_step = ?, last_login_at = ?
+		WHERE team_id = ? AND enabled = 1 AND last_totp_step < ?`,
 		step, now, teamID, step)
 	if err != nil {
 		return fmt.Errorf("更新 TOTP 时间步: %w", err)

@@ -356,20 +356,10 @@ export interface PortalTeam {
   key_count: number
 }
 
-export interface PortalLoginOK {
+export interface PortalLoginResp {
   status: 'ok'
   team: PortalTeam
 }
-
-export interface PortalTOTPSetupRequired {
-  status: 'totp_setup_required'
-  setup_token: string
-  team_name: string
-  secret: string
-  otpauth_uri: string
-}
-
-export type PortalLoginResp = PortalLoginOK | PortalTOTPSetupRequired
 
 export interface PortalMeResp {
   team: PortalTeam
@@ -409,6 +399,8 @@ export interface PortalDimensionRow {
 export interface AdminTeamPortalActionResp {
   team_name?: string
   password?: string
+  totp_secret?: string
+  otpauth_uri?: string
   revoked?: number
   portal: TeamPortalStatus
 }

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import QRCode from 'qrcode'
 import {
   ApiError,
   downloadPortalUsageCSV,
@@ -10,7 +9,6 @@ import {
   type PortalLoginResp,
   type PortalMeResp,
   type PortalTeam,
-  type PortalTOTPSetupRequired,
   type Stats,
   type UsageRow,
   type VKeyCreated,
@@ -29,7 +27,6 @@ import {
   IconMoon,
   IconPlus,
   IconRefresh,
-  IconShield,
   IconSun,
   IconTag,
   IconX,
@@ -105,14 +102,6 @@ function formatKeyBudgets(v: VKeyRow): Array<{ label: string; amount: string }> 
   return out
 }
 
-function formatSecretGroups(secret: string): string {
-  return secret
-    .replace(/\s+/g, '')
-    .toUpperCase()
-    .replace(/(.{4})/g, '$1 ')
-    .trim()
-}
-
 export default function PortalApp({
   surfaceMode,
   dark,
@@ -130,28 +119,12 @@ export default function PortalApp({
   const [fatal, setFatal] = useState('')
   const [toast, setToast] = useState('')
 
-  // 登录表单状态
+  // 登录表单状态（强制三要素：团队名 + 密码 + 6 位动态验证码）
   const [loginTeam, setLoginTeam] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
   const [loginOTP, setLoginOTP] = useState('')
   const [loginErr, setLoginErr] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
-
-  // 首次登录绑定 TOTP 状态
-  const [setupInfo, setSetupInfo] = useState<PortalTOTPSetupRequired | null>(null)
-  const [qrDataUrl, setQrDataUrl] = useState('')
-  const [setupOTP, setSetupOTP] = useState('')
-  const [setupErr, setSetupErr] = useState('')
-  const [secretCopied, setSecretCopied] = useState(false)
-
-  // 修改密码抽屉
-  const [pwdOpen, setPwdOpen] = useState(false)
-  const [curPwd, setCurPwd] = useState('')
-  const [newPwd, setNewPwd] = useState('')
-  const [newPwd2, setNewPwd2] = useState('')
-  const [pwdOTP, setPwdOTP] = useState('')
-  const [pwdErr, setPwdErr] = useState('')
-  const [pwdBusy, setPwdBusy] = useState(false)
 
   const notify = useCallback((msg: string) => setToast(msg), [])
 
@@ -179,33 +152,11 @@ export default function PortalApp({
       .finally(() => setBooting(false))
   }, [])
 
-  // 本地生成 TOTP 二维码（零外网请求，密钥不离开浏览器）
-  useEffect(() => {
-    if (!setupInfo) {
-      setQrDataUrl('')
-      return
-    }
-    let cancelled = false
-    QRCode.toDataURL(setupInfo.otpauth_uri, {
-      width: 210,
-      margin: 2,
-      color: { dark: '#1C1C21', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url)
-      })
-      .catch(() => {
-        if (!cancelled) setQrDataUrl('')
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [setupInfo])
-
   async function submitLogin() {
     const name = loginTeam.trim()
-    if (!name || !loginPassword) {
-      setLoginErr('请输入团队名与密码')
+    const otp = loginOTP.trim()
+    if (!name || !loginPassword || otp.length !== 6) {
+      setLoginErr('请输入团队名、密码与 6 位动态验证码（OTP）')
       return
     }
     setLoginErr('')
@@ -214,48 +165,13 @@ export default function PortalApp({
       const resp = await portalApi<PortalLoginResp>('POST', '/portal/api/login', {
         team_name: name,
         password: loginPassword,
-        otp_code: loginOTP.trim(),
+        otp_code: otp,
       })
-      if (resp.status === 'totp_setup_required') {
-        setSetupInfo(resp)
-        setSetupOTP('')
-        setSetupErr('')
-        setSecretCopied(false)
-      } else {
-        setTeam(resp.team)
-        setLoginPassword('')
-        setLoginOTP('')
-        setSetupInfo(null)
-      }
-    } catch (e) {
-      setLoginErr(e instanceof Error ? e.message : '登录失败')
-    } finally {
-      setLoginBusy(false)
-    }
-  }
-
-  async function submitConfirmTOTP() {
-    if (!setupInfo) return
-    const code = setupOTP.trim()
-    if (code.length !== 6) {
-      setSetupErr('请输入验证器显示的 6 位数字验证码')
-      return
-    }
-    setSetupErr('')
-    setLoginBusy(true)
-    try {
-      const resp = await portalApi<{ status: 'ok'; team: PortalTeam }>(
-        'POST',
-        '/portal/api/totp/confirm',
-        { setup_token: setupInfo.setup_token, otp_code: code },
-      )
       setTeam(resp.team)
-      setSetupInfo(null)
       setLoginPassword('')
       setLoginOTP('')
-      notify('动态口令（OTP）已绑定成功')
     } catch (e) {
-      setSetupErr(e instanceof Error ? e.message : '绑定校验失败')
+      setLoginErr(e instanceof Error ? e.message : '登录失败')
     } finally {
       setLoginBusy(false)
     }
@@ -268,42 +184,7 @@ export default function PortalApp({
       /* 忽略 */
     }
     setTeam(null)
-    setSetupInfo(null)
     setFatal('')
-  }
-
-  async function submitChangePassword() {
-    if (!curPwd || !newPwd || !pwdOTP.trim()) {
-      setPwdErr('请填写当前密码、新密码与 6 位动态验证码')
-      return
-    }
-    if (newPwd.length < 8) {
-      setPwdErr('新密码长度至少需要 8 位')
-      return
-    }
-    if (newPwd !== newPwd2) {
-      setPwdErr('两次输入的新密码不一致')
-      return
-    }
-    setPwdErr('')
-    setPwdBusy(true)
-    try {
-      await portalApi('POST', '/portal/api/password', {
-        current_password: curPwd,
-        new_password: newPwd,
-        otp_code: pwdOTP.trim(),
-      })
-      setPwdOpen(false)
-      setCurPwd('')
-      setNewPwd('')
-      setNewPwd2('')
-      setPwdOTP('')
-      notify('密码已更新，其余设备的历史会话已自动失效')
-    } catch (e) {
-      setPwdErr(e instanceof Error ? e.message : '修改密码失败')
-    } finally {
-      setPwdBusy(false)
-    }
   }
 
   if (booting) {
@@ -332,167 +213,68 @@ export default function PortalApp({
         </div>
 
         <div className="flex flex-1 items-center justify-center px-4 pb-16">
-          {setupInfo ? (
-            <Card className="w-full max-w-md overflow-hidden">
-              <div className="h-1 bg-[var(--e-brand-deep)]" />
-              <div className="flex flex-col gap-5 p-6">
-                <div className="flex items-center gap-3">
-                  <VeyraLogo size={40} />
-                  <div>
-                    <h1 className="text-[18px] font-semibold leading-tight text-[var(--e-brand-deep)]">
-                      绑定动态口令（OTP）
-                    </h1>
-                    <p className="text-[12px] text-[var(--e-cyan-text)]">
-                      团队 <span className="font-mono font-semibold">{setupInfo.team_name}</span>{' '}
-                      首次登录安全激活
-                    </p>
-                  </div>
+          <Card className="w-full max-w-sm overflow-hidden">
+            <div className="h-1 bg-[var(--e-brand-deep)]" />
+            <div className="flex flex-col gap-5 p-6">
+              <div className="flex items-center gap-3">
+                <VeyraLogo size={40} />
+                <div>
+                  <h1 className="text-[18px] font-semibold leading-tight text-[var(--e-brand-deep)]">
+                    Veyra 团队门户
+                  </h1>
+                  <p className="text-[12px] text-[var(--e-cyan-text)]">
+                    团队自助用量与虚拟 Key 工作台
+                  </p>
                 </div>
+              </div>
 
-                <p className="text-[13px] leading-relaxed text-[var(--e-muted)]">
-                  请使用 Google Authenticator、Apple 密码、1Password 或任意 TOTP
-                  验证器扫描下方二维码，并在下方输入生成的 6 位数字验证码完成绑定。
-                </p>
+              <div className="flex flex-col gap-3.5">
+                <Field label="团队名">
+                  <Input
+                    value={loginTeam}
+                    autoFocus
+                    autoComplete="username"
+                    placeholder="输入分配给你的团队名"
+                    onChange={(e) => setLoginTeam(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
+                  />
+                </Field>
 
-                <div className="flex flex-col items-center gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-4">
-                  <div className="rounded-lg border border-[var(--e-border)] bg-white p-2.5">
-                    {qrDataUrl ? (
-                      <img
-                        src={qrDataUrl}
-                        alt="TOTP 二维码"
-                        width={196}
-                        height={196}
-                        className="block h-[196px] w-[196px]"
-                      />
-                    ) : (
-                      <div className="flex h-[196px] w-[196px] items-center justify-center text-[12px] text-neutral-500">
-                        二维码生成中…
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--e-muted)]">手动输入密钥（Base32）</div>
-                      <div className="break-all font-mono text-[12px] font-semibold leading-snug text-[var(--e-text)] select-all">
-                        {formatSecretGroups(setupInfo.secret)}
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(setupInfo.secret)
-                        setSecretCopied(true)
-                        setTimeout(() => setSecretCopied(false), 1800)
-                      }}
-                    >
-                      {secretCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-                      <span>{secretCopied ? '已复制' : '复制'}</span>
-                    </Button>
-                  </div>
-                </div>
+                <Field label="密码">
+                  <Input
+                    type="password"
+                    value={loginPassword}
+                    autoComplete="current-password"
+                    placeholder="输入管理员签发的门户密码"
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
+                  />
+                </Field>
 
                 <Field
-                  label="6 位动态验证码（OTP）"
-                  hint="扫码添加后，输入验证器当前显示的 6 位数字"
-                  error={setupErr}
+                  label="动态验证码（OTP）"
+                  hint="打开验证器 App 输入当前 6 位数字（由管理员提供二维码导入）。"
+                  error={loginErr}
                 >
                   <Input
-                    value={setupOTP}
-                    autoFocus
+                    value={loginOTP}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     maxLength={6}
                     placeholder="000000"
                     className="font-mono tracking-[0.2em]"
-                    onChange={(e) => setSetupOTP(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    onKeyDown={(e) => e.key === 'Enter' && submitConfirmTOTP()}
+                    onChange={(e) => setLoginOTP(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
                   />
                 </Field>
-
-                <div className="flex flex-col gap-2">
-                  <Button onClick={submitConfirmTOTP} disabled={loginBusy} className="w-full">
-                    <IconShield size={15} />
-                    <span>{loginBusy ? '校验中…' : '确认绑定并进入门户'}</span>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setSetupInfo(null)
-                      setSetupErr('')
-                    }}
-                  >
-                    返回登录页
-                  </Button>
-                </div>
               </div>
-            </Card>
-          ) : (
-            <Card className="w-full max-w-sm overflow-hidden">
-              <div className="h-1 bg-[var(--e-brand-deep)]" />
-              <div className="flex flex-col gap-5 p-6">
-                <div className="flex items-center gap-3">
-                  <VeyraLogo size={40} />
-                  <div>
-                    <h1 className="text-[18px] font-semibold leading-tight text-[var(--e-brand-deep)]">
-                      Veyra 团队门户
-                    </h1>
-                    <p className="text-[12px] text-[var(--e-cyan-text)]">
-                      团队自助用量与虚拟 Key 工作台
-                    </p>
-                  </div>
-                </div>
 
-                <div className="flex flex-col gap-3.5">
-                  <Field label="团队名">
-                    <Input
-                      value={loginTeam}
-                      autoFocus
-                      autoComplete="username"
-                      placeholder="输入分配给你的团队名"
-                      onChange={(e) => setLoginTeam(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
-                    />
-                  </Field>
-
-                  <Field label="密码">
-                    <Input
-                      type="password"
-                      value={loginPassword}
-                      autoComplete="current-password"
-                      placeholder="输入门户登录密码"
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
-                    />
-                  </Field>
-
-                  <Field
-                    label="动态验证码（OTP）"
-                    hint="6 位数字；首次登录或重置 OTP 后可留空，验证密码后引导扫码绑定。"
-                    error={loginErr}
-                  >
-                    <Input
-                      value={loginOTP}
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={6}
-                      placeholder="首次登录可留空"
-                      className="font-mono tracking-[0.18em]"
-                      onChange={(e) => setLoginOTP(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      onKeyDown={(e) => e.key === 'Enter' && submitLogin()}
-                    />
-                  </Field>
-                </div>
-
-                <Button onClick={submitLogin} disabled={loginBusy} className="w-full">
-                  <IconLock size={15} />
-                  <span>{loginBusy ? '验证中…' : '登录团队门户'}</span>
-                </Button>
-              </div>
-            </Card>
-          )}
+              <Button onClick={submitLogin} disabled={loginBusy} className="w-full">
+                <IconLock size={15} />
+                <span>{loginBusy ? '验证中…' : '登录团队门户'}</span>
+              </Button>
+            </div>
+          </Card>
         </div>
       </div>
     )
@@ -549,17 +331,6 @@ export default function PortalApp({
         </nav>
 
         <div className="flex flex-col gap-1 border-t border-[var(--e-border)] p-3">
-          <button
-            type="button"
-            onClick={() => {
-              setPwdErr('')
-              setPwdOpen(true)
-            }}
-            className="flex h-9 w-full items-center gap-2.5 rounded-md px-3 text-[13px] font-medium text-[var(--e-muted)] transition-colors duration-150 hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]"
-          >
-            <IconShield size={15} />
-            <span>修改密码</span>
-          </button>
           <button
             type="button"
             onClick={() => setDark(!dark)}
@@ -672,52 +443,6 @@ export default function PortalApp({
           )}
         </main>
       </div>
-
-      {/* 修改密码抽屉 */}
-      <Drawer
-        open={pwdOpen}
-        title="修改门户密码"
-        description="修改密码需要校验当前密码与 6 位动态验证码，成功后其余设备的历史会话将自动失效。"
-        width="max-w-[440px]"
-        onClose={() => setPwdOpen(false)}
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setPwdOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={submitChangePassword} disabled={pwdBusy}>
-              {pwdBusy ? '提交中…' : '确认修改'}
-            </Button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <Field label="当前密码">
-            <Input
-              type="password"
-              value={curPwd}
-              autoFocus
-              onChange={(e) => setCurPwd(e.target.value)}
-            />
-          </Field>
-          <Field label="新密码" hint="至少 8 位，建议包含大小写字母与数字">
-            <Input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} />
-          </Field>
-          <Field label="确认新密码">
-            <Input type="password" value={newPwd2} onChange={(e) => setNewPwd2(e.target.value)} />
-          </Field>
-          <Field label="6 位动态验证码（OTP）" error={pwdErr}>
-            <Input
-              value={pwdOTP}
-              inputMode="numeric"
-              maxLength={6}
-              placeholder="000000"
-              className="font-mono tracking-[0.2em]"
-              onChange={(e) => setPwdOTP(e.target.value.replace(/\D/g, '').slice(0, 6))}
-            />
-          </Field>
-        </div>
-      </Drawer>
 
       <Toast message={toast} onClose={() => setToast('')} />
     </div>

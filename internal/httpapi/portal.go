@@ -3,8 +3,6 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,21 +15,14 @@ import (
 )
 
 const (
-	portalCookieName    = "veyra_portal_session"
-	portalCSRFHeader    = "X-Veyra-Portal"
-	portalSessionTTL    = 7 * 24 * time.Hour
-	portalEnrollTTL     = 10 * time.Minute
-	portalFailWindow    = 5 * time.Minute
-	portalMaxPairFails  = 5
-	portalMaxIPFails    = 20
-	portalTOTPIssuer    = "Veyra"
+	portalCookieName   = "veyra_portal_session"
+	portalCSRFHeader   = "X-Veyra-Portal"
+	portalSessionTTL   = 7 * 24 * time.Hour
+	portalFailWindow   = 5 * time.Minute
+	portalMaxPairFails = 5
+	portalMaxIPFails   = 20
+	portalTOTPIssuer   = "Veyra"
 )
-
-type portalEnrollEntry struct {
-	teamID    int64
-	teamName  string
-	expiresAt time.Time
-}
 
 type portalTeamCtxKey struct{}
 
@@ -41,17 +32,15 @@ func portalTeamFromContext(ctx context.Context) store.Team {
 }
 
 func (s *Server) portalRoutes(mux *http.ServeMux) {
-	// 公开认证端点（写操作强制 X-Veyra-Portal 头防跨站表单 CSRF）
+	// 公开认证端点（写操作强制 X-Veyra-Portal 头防跨站表单 CSRF；强制三要素一步登录）
 	mux.HandleFunc("POST /portal/api/login", s.portalCSRF(s.portalLogin))
-	mux.HandleFunc("POST /portal/api/totp/confirm", s.portalCSRF(s.portalConfirmTOTP))
 	mux.HandleFunc("POST /portal/api/logout", s.portalCSRF(s.portalLogout))
 
-	// 已登录团队隔离端点（严格绑定 Session 所属 team_id）
+	// 已登录团队隔离端点（严格绑定 Session 所属 team_id；密码与 OTP 仅允许内网超管重置）
 	authRead := func(h http.HandlerFunc) http.HandlerFunc { return s.portalAuth(h) }
 	authWrite := func(h http.HandlerFunc) http.HandlerFunc { return s.portalCSRF(s.portalAuth(h)) }
 
 	mux.HandleFunc("GET /portal/api/me", authRead(s.portalMe))
-	mux.HandleFunc("POST /portal/api/password", authWrite(s.portalChangePassword))
 	mux.HandleFunc("GET /portal/api/stats", authRead(s.portalStats))
 	mux.HandleFunc("GET /portal/api/usage", authRead(s.portalUsage))
 	mux.HandleFunc("GET /portal/api/usage/export", authRead(s.portalUsageExport))
@@ -217,49 +206,6 @@ func pruneTimestamps(list []time.Time, cutoff time.Time) []time.Time {
 	return out
 }
 
-func (s *Server) issuePortalEnrollToken(teamID int64, teamName string) (string, error) {
-	b := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, b); err != nil {
-		return "", err
-	}
-	tok := base64.RawURLEncoding.EncodeToString(b)
-	now := s.now()
-
-	s.portalMu.Lock()
-	defer s.portalMu.Unlock()
-	for k, v := range s.portalEnrolls {
-		if now.After(v.expiresAt) || v.teamID == teamID {
-			delete(s.portalEnrolls, k)
-		}
-	}
-	s.portalEnrolls[tok] = portalEnrollEntry{
-		teamID:    teamID,
-		teamName:  teamName,
-		expiresAt: now.Add(portalEnrollTTL),
-	}
-	return tok, nil
-}
-
-func (s *Server) peekPortalEnrollToken(tok string) (portalEnrollEntry, bool) {
-	now := s.now()
-	s.portalMu.Lock()
-	defer s.portalMu.Unlock()
-	e, ok := s.portalEnrolls[tok]
-	if !ok || now.After(e.expiresAt) {
-		if ok {
-			delete(s.portalEnrolls, tok)
-		}
-		return portalEnrollEntry{}, false
-	}
-	return e, true
-}
-
-func (s *Server) deletePortalEnrollToken(tok string) {
-	s.portalMu.Lock()
-	delete(s.portalEnrolls, tok)
-	s.portalMu.Unlock()
-}
-
 func (s *Server) buildPortalTeamPayload(ctx context.Context, t store.Team) (map[string]any, error) {
 	since := store.BudgetPeriodStart(t.BudgetPeriod, s.now())
 	spent, err := s.st.TeamCostSince(ctx, t.ID, since)
@@ -285,7 +231,7 @@ func (s *Server) buildPortalTeamPayload(ctx context.Context, t store.Team) (map[
 	}, nil
 }
 
-// ---- 登录 / TOTP 绑定 / 退出 ----
+// ---- 登录 / 退出（强制三要素一步验证：团队名 + 密码 + 6 位 OTP）----
 
 func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -300,8 +246,8 @@ func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
 	teamName := strings.TrimSpace(req.TeamName)
 	password := req.Password
 	otpCode := strings.TrimSpace(req.OTPCode)
-	if teamName == "" || password == "" {
-		s.writeAPIError(w, http.StatusBadRequest, "missing_credentials", "请输入团队名与密码")
+	if teamName == "" || password == "" || otpCode == "" {
+		s.writeAPIError(w, http.StatusBadRequest, "missing_credentials", "请输入团队名、密码与 6 位动态验证码（OTP）")
 		return
 	}
 
@@ -312,46 +258,24 @@ func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc, err := s.st.GetTeamPortalAccountByTeamName(r.Context(), teamName)
-	if err != nil || !acc.Enabled {
+	if err != nil || !acc.Enabled || strings.TrimSpace(acc.TOTPSecret) == "" {
 		// 无论团队不存在、未开通或已停用，均做等时哑哈希并返回统一报错，防止枚举团队名。
 		store.VerifyPasswordDummy(password)
 		s.recordPortalFailure(ip, teamName)
-		s.writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "团队名或密码无效")
+		s.writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "团队名、密码或动态验证码无效")
 		return
 	}
 	if !store.VerifyPassword(password, acc.PasswordHash) {
 		s.recordPortalFailure(ip, teamName)
-		s.writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "团队名或密码无效")
+		s.writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "团队名、密码或动态验证码无效")
 		return
 	}
 
-	// 首次登录（或超管重置 OTP 后）：引导扫描二维码并回填 6 位动态码激活
-	if !acc.TOTPEnabled {
-		setupToken, err := s.issuePortalEnrollToken(acc.TeamID, acc.TeamName)
-		if err != nil {
-			s.writeAPIError(w, http.StatusInternalServerError, "enroll_token", "生成绑定令牌失败")
-			return
-		}
-		s.clearPortalFailures(ip, teamName)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status":      "totp_setup_required",
-			"setup_token": setupToken,
-			"team_name":   acc.TeamName,
-			"secret":      acc.TOTPSecret,
-			"otpauth_uri": store.BuildOTPAuthURI(portalTOTPIssuer, acc.TeamName, acc.TOTPSecret),
-		})
-		return
-	}
-
-	// 已绑定 TOTP：强制校验 6 位动态码 + 30s 窗口防重放
-	if otpCode == "" {
-		s.writeAPIError(w, http.StatusUnauthorized, "otp_required", "请输入 6 位动态验证码（OTP）")
-		return
-	}
+	// 强制校验 6 位动态码 + 30s 窗口防重放
 	step, ok := store.VerifyTOTP(acc.TOTPSecret, otpCode, s.now())
 	if !ok {
 		s.recordPortalFailure(ip, teamName)
-		s.writeAPIError(w, http.StatusUnauthorized, "invalid_otp", "动态验证码无效，请核对验证器时间后重试")
+		s.writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "团队名、密码或动态验证码无效")
 		return
 	}
 	if err := s.st.ConsumeTeamPortalTOTPStep(r.Context(), acc.TeamID, step); err != nil {
@@ -387,74 +311,6 @@ func (s *Server) portalLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) portalConfirmTOTP(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SetupToken string `json:"setup_token"`
-		OTPCode    string `json:"otp_code"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		s.writeAPIError(w, http.StatusBadRequest, "invalid_json", "请求体不是合法 JSON")
-		return
-	}
-	setupToken := strings.TrimSpace(req.SetupToken)
-	otpCode := strings.TrimSpace(req.OTPCode)
-	if setupToken == "" || otpCode == "" {
-		s.writeAPIError(w, http.StatusBadRequest, "missing_fields", "请输入 6 位动态验证码")
-		return
-	}
-
-	ip := clientIP(r)
-	entry, ok := s.peekPortalEnrollToken(setupToken)
-	if !ok {
-		s.writeAPIError(w, http.StatusUnauthorized, "setup_expired", "绑定会话已过期，请返回重新输入团队名与密码")
-		return
-	}
-	if !s.checkPortalRateLimit(ip, entry.teamName) {
-		s.writeAPIError(w, http.StatusTooManyRequests, "rate_limited", "验证失败次数过多，请 5 分钟后再试")
-		return
-	}
-
-	acc, err := s.st.GetTeamPortalAccountByTeamID(r.Context(), entry.teamID)
-	if err != nil || !acc.Enabled {
-		s.deletePortalEnrollToken(setupToken)
-		s.writeAPIError(w, http.StatusUnauthorized, "portal_disabled", "该团队门户账号已停用")
-		return
-	}
-	step, valid := store.VerifyTOTP(acc.TOTPSecret, otpCode, s.now())
-	if !valid {
-		s.recordPortalFailure(ip, entry.teamName)
-		s.writeAPIError(w, http.StatusUnauthorized, "invalid_otp", "动态验证码不正确，请确认扫码无误后重试")
-		return
-	}
-	if err := s.st.ActivateTeamPortalTOTP(r.Context(), acc.TeamID, step); err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "activate_totp", err.Error())
-		return
-	}
-	s.deletePortalEnrollToken(setupToken)
-
-	rawToken, _, err := s.st.CreateTeamPortalSession(r.Context(), acc.TeamID, portalSessionTTL)
-	if err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "create_session", err.Error())
-		return
-	}
-	team, err := s.st.GetTeamByID(r.Context(), acc.TeamID)
-	if err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "load_team", err.Error())
-		return
-	}
-	payload, err := s.buildPortalTeamPayload(r.Context(), team)
-	if err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "load_team_stats", err.Error())
-		return
-	}
-	s.clearPortalFailures(ip, entry.teamName)
-	setPortalCookie(w, r, rawToken, portalSessionTTL)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"team":   payload,
-	})
-}
-
 func (s *Server) portalLogout(w http.ResponseWriter, r *http.Request) {
 	if raw := portalCookieToken(r); raw != "" {
 		_ = s.st.DeleteTeamPortalSession(r.Context(), raw)
@@ -476,46 +332,6 @@ func (s *Server) portalMe(w http.ResponseWriter, r *http.Request) {
 		"team":         payload,
 		"totp_enabled": true,
 	})
-}
-
-func (s *Server) portalChangePassword(w http.ResponseWriter, r *http.Request) {
-	team := portalTeamFromContext(r.Context())
-	var req struct {
-		CurrentPassword string `json:"current_password"`
-		NewPassword     string `json:"new_password"`
-		OTPCode         string `json:"otp_code"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		s.writeAPIError(w, http.StatusBadRequest, "invalid_json", "请求体不是合法 JSON")
-		return
-	}
-	if req.CurrentPassword == "" || strings.TrimSpace(req.NewPassword) == "" || strings.TrimSpace(req.OTPCode) == "" {
-		s.writeAPIError(w, http.StatusBadRequest, "missing_fields", "请填写当前密码、新密码与 6 位动态验证码")
-		return
-	}
-	acc, err := s.st.GetTeamPortalAccountByTeamID(r.Context(), team.ID)
-	if err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "load_account", err.Error())
-		return
-	}
-	step, ok := store.VerifyTOTP(acc.TOTPSecret, req.OTPCode, s.now())
-	if !ok {
-		s.writeAPIError(w, http.StatusUnauthorized, "invalid_otp", "动态验证码无效")
-		return
-	}
-	if err := s.st.ConsumeTeamPortalTOTPStep(r.Context(), team.ID, step); err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, store.ErrTOTPReplayed) {
-			status = http.StatusUnauthorized
-		}
-		s.writeAPIError(w, status, "otp_replayed", err.Error())
-		return
-	}
-	if err := s.st.ChangeTeamPortalPassword(r.Context(), team.ID, req.CurrentPassword, req.NewPassword, portalCookieToken(r)); err != nil {
-		s.writeAPIError(w, http.StatusBadRequest, "change_password", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func portalUsageFilter(r *http.Request, teamName string) store.UsageFilter {

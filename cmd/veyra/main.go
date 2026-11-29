@@ -523,12 +523,12 @@ func runTeamPortal(ctx context.Context, st *store.Store, args []string, stdout i
 	}
 	switch sub {
 	case "enable":
-		pwd, status, err := st.EnableTeamPortal(ctx, teamName, *password)
+		pwd, secret, status, err := st.EnableTeamPortal(ctx, teamName, *password)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "已为团队 %s 开通公网门户登录\n初始密码=%s\n（明文密码仅显示这一次；首次登录时将引导扫码绑定 OTP；totp_enabled=%v）\n",
-			status.TeamName, pwd, status.TOTPEnabled)
+		fmt.Fprintf(stdout, "已为团队 %s 开通公网门户登录\n初始密码=%s\nTOTP密钥=%s\notpauth_uri=%s\n（密码与 TOTP 密钥仅显示这一次，请交付给团队负责人扫码绑定；登录强制校验团队名 + 密码 + 6 位 OTP）\n",
+			status.TeamName, pwd, secret, store.BuildOTPAuthURI("Veyra", status.TeamName, secret))
 		return nil
 	case "reset-password":
 		pwd, status, err := st.ResetTeamPortalPassword(ctx, teamName, *password)
@@ -539,11 +539,12 @@ func runTeamPortal(ctx context.Context, st *store.Store, args []string, stdout i
 			status.TeamName, pwd)
 		return nil
 	case "reset-totp":
-		status, err := st.ResetTeamPortalTOTP(ctx, teamName)
+		secret, status, err := st.ResetTeamPortalTOTP(ctx, teamName)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "已重置团队 %s 的 OTP 绑定（旧会话已全部吊销；下次登录将引导重新扫码绑定）\n", status.TeamName)
+		fmt.Fprintf(stdout, "已重置团队 %s 的 OTP 密钥（旧会话已全部吊销）\n新TOTP密钥=%s\notpauth_uri=%s\n（仅显示这一次，请让团队重新扫描导入验证器）\n",
+			status.TeamName, secret, store.BuildOTPAuthURI("Veyra", status.TeamName, secret))
 		return nil
 	case "disable":
 		status, err := st.SetTeamPortalEnabled(ctx, teamName, false)

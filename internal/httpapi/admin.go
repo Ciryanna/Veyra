@@ -555,7 +555,7 @@ func (s *Server) adminTeamPortalEnable(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
 		return
 	}
-	pwd, st, err := s.st.EnableTeamPortal(r.Context(), req.TeamName, req.Password)
+	pwd, secret, st, err := s.st.EnableTeamPortal(r.Context(), req.TeamName, req.Password)
 	if err != nil {
 		code := 400
 		if errors.Is(err, store.ErrTeamNotFound) {
@@ -565,9 +565,11 @@ func (s *Server) adminTeamPortalEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"team_name": st.TeamName,
-		"password":  pwd,
-		"portal":    portalStatusPayload(st),
+		"team_name":   st.TeamName,
+		"password":    pwd,
+		"totp_secret": secret,
+		"otpauth_uri": store.BuildOTPAuthURI(portalTOTPIssuer, st.TeamName, secret),
+		"portal":      portalStatusPayload(st),
 	})
 }
 
@@ -612,7 +614,7 @@ func (s *Server) adminTeamPortalResetTOTP(w http.ResponseWriter, r *http.Request
 		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
 		return
 	}
-	st, err := s.st.ResetTeamPortalTOTP(r.Context(), req.TeamName)
+	secret, st, err := s.st.ResetTeamPortalTOTP(r.Context(), req.TeamName)
 	if err != nil {
 		code := 400
 		if errors.Is(err, store.ErrTeamNotFound) || errors.Is(err, store.ErrPortalNotConfigured) {
@@ -622,8 +624,10 @@ func (s *Server) adminTeamPortalResetTOTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"team_name": st.TeamName,
-		"portal":    portalStatusPayload(st),
+		"team_name":   st.TeamName,
+		"totp_secret": secret,
+		"otpauth_uri": store.BuildOTPAuthURI(portalTOTPIssuer, st.TeamName, secret),
+		"portal":      portalStatusPayload(st),
 	})
 }
 

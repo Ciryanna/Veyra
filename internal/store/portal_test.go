@@ -72,12 +72,12 @@ func TestStoreTeamPortalLifecycleAndEncryption(t *testing.T) {
 		t.Fatalf("UpsertTeam: %v", err)
 	}
 
-	pwd, status, err := st.EnableTeamPortal(ctx, "alpha", "")
+	pwd, secret, status, err := st.EnableTeamPortal(ctx, "alpha", "")
 	if err != nil {
 		t.Fatalf("EnableTeamPortal: %v", err)
 	}
-	if pwd == "" || !status.Configured || !status.Enabled || status.TOTPEnabled {
-		t.Fatalf("unexpected initial portal status: pwd=%q status=%+v", pwd, status)
+	if pwd == "" || secret == "" || !status.Configured || !status.Enabled || !status.TOTPEnabled {
+		t.Fatalf("unexpected initial portal status: pwd=%q secret=%q status=%+v", pwd, secret, status)
 	}
 
 	// Verify TOTP secret is encrypted at rest in SQLite
@@ -93,15 +93,15 @@ func TestStoreTeamPortalLifecycleAndEncryption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTeamPortalAccountByTeamName: %v", err)
 	}
-	if !VerifyPassword(pwd, acc.PasswordHash) {
-		t.Fatal("initial password did not verify")
+	if !VerifyPassword(pwd, acc.PasswordHash) || acc.TOTPSecret != secret {
+		t.Fatal("initial password or secret did not verify")
 	}
 
-	// Activate TOTP and verify replay protection
+	// Verify TOTP replay protection
 	now := time.Unix(1735689600, 0)
 	_, step1, _ := GenerateTOTPAt(acc.TOTPSecret, now)
-	if err := st.ActivateTeamPortalTOTP(ctx, team.ID, step1); err != nil {
-		t.Fatalf("ActivateTeamPortalTOTP: %v", err)
+	if err := st.ConsumeTeamPortalTOTPStep(ctx, team.ID, step1); err != nil {
+		t.Fatalf("ConsumeTeamPortalTOTPStep first step: %v", err)
 	}
 	if err := st.ConsumeTeamPortalTOTPStep(ctx, team.ID, step1); !errors.Is(err, ErrTOTPReplayed) {
 		t.Fatalf("expected ErrTOTPReplayed on same step, got %v", err)
@@ -120,13 +120,13 @@ func TestStoreTeamPortalLifecycleAndEncryption(t *testing.T) {
 		t.Fatalf("LookupTeamPortalSession failed: team=%+v err=%v", gotTeam, err)
 	}
 
-	// Reset TOTP revokes sessions and clears totp_enabled
-	stAfterReset, err := st.ResetTeamPortalTOTP(ctx, "alpha")
+	// Reset TOTP generates new secret, keeps totp_enabled=true, and revokes sessions
+	newSecret, stAfterReset, err := st.ResetTeamPortalTOTP(ctx, "alpha")
 	if err != nil {
 		t.Fatalf("ResetTeamPortalTOTP: %v", err)
 	}
-	if stAfterReset.TOTPEnabled || stAfterReset.ActiveSessions != 0 {
-		t.Fatalf("expected TOTP disabled and 0 sessions after reset, got %+v", stAfterReset)
+	if newSecret == "" || newSecret == secret || !stAfterReset.TOTPEnabled || stAfterReset.ActiveSessions != 0 {
+		t.Fatalf("expected new TOTP secret, totp_enabled=true, and 0 sessions after reset, got secret=%q status=%+v", newSecret, stAfterReset)
 	}
 	if _, err := st.LookupTeamPortalSession(ctx, tok, time.Now()); !errors.Is(err, ErrSessionInvalid) {
 		t.Fatalf("expected ErrSessionInvalid after TOTP reset, got %v", err)

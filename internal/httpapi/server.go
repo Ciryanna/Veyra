@@ -28,9 +28,8 @@ type Server struct {
 	egressURL   string // 非空 = primary 模式：overseas provider 改道至此
 	egressKey   string
 
-	portalMu      sync.Mutex
-	portalEnrolls map[string]portalEnrollEntry
-	portalFails   map[string][]time.Time
+	portalMu    sync.Mutex
+	portalFails map[string][]time.Time
 }
 
 // Options 是唯一构造入口。AdminToken 为空 = 不注册管理路由，
@@ -58,11 +57,10 @@ func New(opts Options) *Server {
 		cb:            provider.NewCircuitBreaker(opts.CBThreshold, opts.CBCooldown),
 		log:           opts.Log,
 		now:           time.Now,
-		adminToken:    opts.AdminToken,
-		egressURL:     strings.TrimRight(opts.EgressURL, "/"),
-		egressKey:     opts.EgressKey,
-		portalEnrolls: make(map[string]portalEnrollEntry),
-		portalFails:   make(map[string][]time.Time),
+		adminToken:  opts.AdminToken,
+		egressURL:   strings.TrimRight(opts.EgressURL, "/"),
+		egressKey:   opts.EgressKey,
+		portalFails: make(map[string][]time.Time),
 	}
 }
 

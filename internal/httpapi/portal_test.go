@@ -137,7 +137,7 @@ func TestTeamPortalAuthEnrollmentReplayAndIsolation(t *testing.T) {
 	admH := srv.AdminHandler()
 	pubH := srv.PublicHandler()
 
-	// 1) Admin provisions portal account for alpha
+	// 1) Admin provisions portal account for alpha -> receives initial password + TOTP secret/URI directly
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/teams/portal/enable", strings.NewReader(`{"team_name":"alpha"}`))
 	req.Header.Set("Authorization", "Bearer secret-admin-token")
 	req.Header.Set("Content-Type", "application/json")
@@ -147,49 +147,41 @@ func TestTeamPortalAuthEnrollmentReplayAndIsolation(t *testing.T) {
 		t.Fatalf("admin enable portal failed: %d %s", rr.Code, rr.Body.String())
 	}
 	var enableResp struct {
-		Password string `json:"password"`
+		Password   string `json:"password"`
+		TOTPSecret string `json:"totp_secret"`
+		OTPAuthURI string `json:"otpauth_uri"`
 	}
 	_ = json.Unmarshal(rr.Body.Bytes(), &enableResp)
-	if enableResp.Password == "" {
-		t.Fatal("expected generated password")
+	if enableResp.Password == "" || enableResp.TOTPSecret == "" || !strings.HasPrefix(enableResp.OTPAuthURI, "otpauth://totp/") {
+		t.Fatalf("expected password + totp_secret + otpauth_uri, got %+v", enableResp)
 	}
 
 	// 2) CSRF header required on POST /portal/api/login
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
-		"team_name": "alpha", "password": enableResp.Password,
+		"team_name": "alpha", "password": enableResp.Password, "otp_code": "123456",
 	}, nil, false)
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 without CSRF header, got %d", rr.Code)
 	}
 
-	// 3) First login triggers TOTP enrollment
+	// 3) Blank OTP is rejected immediately (no public self-enrollment flow)
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
-		"team_name": "alpha", "password": enableResp.Password,
+		"team_name": "alpha", "password": enableResp.Password, "otp_code": "",
 	}, nil, true)
-	if rr.Code != 200 {
-		t.Fatalf("first login failed: %d %s", rr.Code, rr.Body.String())
-	}
-	var loginSetup struct {
-		Status     string `json:"status"`
-		SetupToken string `json:"setup_token"`
-		Secret     string `json:"secret"`
-		OTPAuthURI string `json:"otpauth_uri"`
-	}
-	_ = json.Unmarshal(rr.Body.Bytes(), &loginSetup)
-	if loginSetup.Status != "totp_setup_required" || loginSetup.SetupToken == "" || loginSetup.Secret == "" {
-		t.Fatalf("unexpected first login response: %+v", loginSetup)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when otp_code is blank, got %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 4) Confirm TOTP with valid 6-digit code -> receives HttpOnly session cookie
-	code1, _, err := store.GenerateTOTPAt(loginSetup.Secret, clock)
+	// 4) Strict 3-factor login with valid 6-digit OTP -> receives HttpOnly session cookie
+	code1, _, err := store.GenerateTOTPAt(enableResp.TOTPSecret, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/totp/confirm", map[string]any{
-		"setup_token": loginSetup.SetupToken, "otp_code": code1,
+	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
+		"team_name": "alpha", "password": enableResp.Password, "otp_code": code1,
 	}, nil, true)
 	if rr.Code != 200 {
-		t.Fatalf("totp confirm failed: %d %s", rr.Code, rr.Body.String())
+		t.Fatalf("3FA login failed: %d %s", rr.Code, rr.Body.String())
 	}
 	cookies := rr.Result().Cookies()
 	if len(cookies) == 0 || cookies[0].Name != portalCookieName || !cookies[0].HttpOnly {
@@ -204,7 +196,7 @@ func TestTeamPortalAuthEnrollmentReplayAndIsolation(t *testing.T) {
 		t.Fatalf("expected replay rejection, got %d %s", rr.Code, rr.Body.String())
 	}
 	clock = clock.Add(30 * time.Second)
-	code2, _, _ := store.GenerateTOTPAt(loginSetup.Secret, clock)
+	code2, _, _ := store.GenerateTOTPAt(enableResp.TOTPSecret, clock)
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
 		"team_name": "alpha", "password": enableResp.Password, "otp_code": code2,
 	}, nil, true)
@@ -251,36 +243,46 @@ func TestTeamPortalAuthEnrollmentReplayAndIsolation(t *testing.T) {
 		t.Fatalf("team portal must not allow creating dimensions, got %d", rr.Code)
 	}
 
-	// 7) Team self-service key creation & password change
+	// 7) Team self-service key creation succeeds; self-service password change & totp confirm are disabled (404/405)
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/vkeys", map[string]any{
 		"label": "staging", "purpose": "测试", "budget_daily_usd": 5,
 	}, cookies, true)
 	if rr.Code != http.StatusCreated || !strings.Contains(rr.Body.String(), `"app_name":"alpha/staging"`) {
 		t.Fatalf("portal create vkey failed: %d %s", rr.Code, rr.Body.String())
 	}
-
-	clock = clock.Add(30 * time.Second)
-	code3, _, _ := store.GenerateTOTPAt(loginSetup.Secret, clock)
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/password", map[string]any{
-		"current_password": enableResp.Password,
-		"new_password":     "NewTeamPass-2026!",
-		"otp_code":         code3,
+		"current_password": enableResp.Password, "new_password": "NewTeamPass-2026!", "otp_code": "123456",
 	}, cookies, true)
-	if rr.Code != 200 {
-		t.Fatalf("portal change password failed: %d %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusNotFound && rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("team self password change must not be available, got %d", rr.Code)
+	}
+
+	// Admin resets TOTP -> returns new secret/URI and revokes old session
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/teams/portal/reset-totp", strings.NewReader(`{"team_name":"alpha"}`))
+	req.Header.Set("Authorization", "Bearer secret-admin-token")
+	req.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	admH.ServeHTTP(rr, req)
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), `"totp_secret"`) {
+		t.Fatalf("admin reset-totp failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// Old cookie is immediately invalidated after TOTP reset
+	rr = doPortalJSON(t, pubH, http.MethodGet, "/portal/api/me", nil, cookies, false)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old cookie invalidated after TOTP reset, got %d", rr.Code)
 	}
 
 	// 8) Brute-force rate limiting triggers 429 after 5 wrong attempts
 	for i := 0; i < 5; i++ {
 		rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
-			"team_name": "alpha", "password": "wrong-password",
+			"team_name": "alpha", "password": "wrong-password", "otp_code": "000000",
 		}, nil, true)
 		if rr.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d expected 401, got %d", i+1, rr.Code)
 		}
 	}
 	rr = doPortalJSON(t, pubH, http.MethodPost, "/portal/api/login", map[string]any{
-		"team_name": "alpha", "password": "NewTeamPass-2026!",
+		"team_name": "alpha", "password": enableResp.Password, "otp_code": "000000",
 	}, nil, true)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after 5 failed attempts, got %d %s", rr.Code, rr.Body.String())
