@@ -3,7 +3,6 @@ import {
   ApiError,
   downloadPortalUsageCSV,
   portalApi,
-  type BudgetPeriod,
   type PortalAllowedModelsResp,
   type PortalDimensionRow,
   type PortalLoginResp,
@@ -70,14 +69,16 @@ const WINDOWS = [
   { value: '', label: '全部' },
 ]
 
-const PERIOD_LABELS: Record<BudgetPeriod, string> = {
-  daily: '每日',
-  weekly: '每周',
-  monthly: '每月',
-  total: '累计',
-}
-
 const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+
+function getPortalTeamBudgets(t: PortalTeam) {
+  return [
+    { key: 'daily', label: '每日预算', spent: t.spent_daily_usd, cap: t.budget_daily_usd },
+    { key: 'weekly', label: '每周预算', spent: t.spent_weekly_usd, cap: t.budget_weekly_usd },
+    { key: 'monthly', label: '每月预算', spent: t.spent_monthly_usd, cap: t.budget_monthly_usd },
+    { key: 'total', label: '累计预算', spent: t.spent_total_usd, cap: t.budget_total_usd },
+  ].filter((it) => it.cap > 0)
+}
 
 function purposeTone(purpose: string): BadgeTone {
   const p = purpose.toLowerCase()
@@ -496,8 +497,7 @@ function PortalOverviewTab({
 
   const errRate =
     stats && stats.requests > 0 ? ((stats.errors / stats.requests) * 100).toFixed(1) : '0.0'
-  const budgetPct =
-    team.budget_usd > 0 ? Math.min(100, (team.spent_usd / team.budget_usd) * 100) : 0
+  const teamBudgets = getPortalTeamBudgets(team)
 
   async function handleExport() {
     setExporting(true)
@@ -535,34 +535,51 @@ function PortalOverviewTab({
         </div>
       </div>
 
-      {team.budget_usd > 0 && (
+      {teamBudgets.length > 0 && (
         <Card className="p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-[var(--e-text)]">团队共享周期预算</span>
-              <Badge tone="outline">{PERIOD_LABELS[team.budget_period]}</Badge>
-            </div>
-            <div className="font-mono text-[13px]">
-              <span className="font-semibold text-[var(--e-primary)]">
-                {fmtUSD(team.spent_usd)}
-              </span>{' '}
-              <span className="text-[var(--e-muted)]">/ {fmtUSD(team.budget_usd)}</span>{' '}
-              <span className="text-[12px] text-[var(--e-muted)]">({budgetPct.toFixed(1)}%)</span>
-            </div>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[14px] font-semibold text-[var(--e-text)]">团队共享预算上限</span>
+            <span className="text-[12px] text-[var(--e-muted)]">
+              全部已配置周期同时生效，任一超额即停止转发
+            </span>
           </div>
-          <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
-            <div
-              className="h-full rounded-full transition-all duration-300"
-              style={{
-                width: `${budgetPct}%`,
-                backgroundColor:
-                  budgetPct >= 90
-                    ? 'var(--e-danger)'
-                    : budgetPct >= 75
-                      ? 'var(--e-warning)'
-                      : 'var(--e-primary)',
-              }}
-            />
+          <div
+            className={cn(
+              'grid gap-3.5',
+              teamBudgets.length === 1 ? 'grid-cols-1' : 'sm:grid-cols-2',
+            )}
+          >
+            {teamBudgets.map((b) => {
+              const pct = Math.min(100, (b.spent / b.cap) * 100)
+              return (
+                <div key={b.key}>
+                  <div className="flex items-center justify-between gap-2 text-[13px]">
+                    <span className="font-medium text-[var(--e-muted)]">{b.label}</span>
+                    <div className="font-mono text-[13px]">
+                      <span className="font-semibold text-[var(--e-primary)]">
+                        {b.spent > 0 ? fmtUSD(b.spent) : '$0'}
+                      </span>{' '}
+                      <span className="text-[var(--e-muted)]">/ {fmtUSD(b.cap)}</span>{' '}
+                      <span className="text-[12px] text-[var(--e-muted)]">({pct.toFixed(1)}%)</span>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${pct}%`,
+                        backgroundColor:
+                          pct >= 90
+                            ? 'var(--e-danger)'
+                            : pct >= 75
+                              ? 'var(--e-warning)'
+                              : 'var(--e-primary)',
+                      }}
+                    />
+                  </div>
+                </div>
+              )
+            })}
           </div>
         </Card>
       )}

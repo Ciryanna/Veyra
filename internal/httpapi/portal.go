@@ -207,8 +207,7 @@ func pruneTimestamps(list []time.Time, cutoff time.Time) []time.Time {
 }
 
 func (s *Server) buildPortalTeamPayload(ctx context.Context, t store.Team) (map[string]any, error) {
-	since := store.BudgetPeriodStart(t.BudgetPeriod, s.now())
-	spent, err := s.st.TeamCostSince(ctx, t.ID, since)
+	spent, err := s.st.TeamSpentBudgets(ctx, t.ID, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -220,14 +219,21 @@ func (s *Server) buildPortalTeamPayload(ctx context.Context, t store.Team) (map[
 	if allowed == nil {
 		allowed = []string{}
 	}
+	bd, bw, bm, bt := vkeyBudgetFields(t.Budgets)
+	sd, sw, sm, st := vkeyBudgetFields(spent)
 	return map[string]any{
-		"name":           t.Name,
-		"description":    t.Description,
-		"budget_usd":     store.NanoToUSD(t.BudgetNano),
-		"budget_period":  t.BudgetPeriod,
-		"spent_usd":      store.NanoToUSD(spent),
-		"allowed_models": allowed,
-		"key_count":      len(vs),
+		"name":               t.Name,
+		"description":        t.Description,
+		"budget_daily_usd":   bd,
+		"budget_weekly_usd":  bw,
+		"budget_monthly_usd": bm,
+		"budget_total_usd":   bt,
+		"spent_daily_usd":    sd,
+		"spent_weekly_usd":   sw,
+		"spent_monthly_usd":  sm,
+		"spent_total_usd":    st,
+		"allowed_models":     allowed,
+		"key_count":          len(vs),
 	}, nil
 }
 

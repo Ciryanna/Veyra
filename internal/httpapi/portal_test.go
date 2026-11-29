@@ -114,7 +114,11 @@ func TestTeamPortalAuthEnrollmentReplayAndIsolation(t *testing.T) {
 	_, _ = st.UpsertDimension(ctx, store.UsageDimension{Key: "user", Label: "用户"})
 
 	_, _ = st.UpsertTeam(ctx, store.Team{
-		Name: "alpha", Description: "Alpha Team", BudgetNano: store.USDToNano(20), BudgetPeriod: "monthly",
+		Name: "alpha", Description: "Alpha Team",
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(5),
+			MonthlyNano: store.USDToNano(20),
+		},
 		AllowedModels: []string{"cn-ds", "deepseek/deepseek-chat"},
 	})
 	_, _ = st.UpsertTeam(ctx, store.Team{Name: "beta", Description: "Beta Team"})

@@ -23,17 +23,16 @@ var (
 )
 
 // Team 表示一个业务团队或应用组，旗下可签发多把不同用途（如 prod/test/dev）的虚拟 Key，
-// 并支持可选的团队级共享周期预算与允许访问的路由/模型范围。
+// 并支持与单 Key 一致的四维可组合共享预算（每日/每周/每月/累计同时生效）与允许访问的路由/模型范围。
 type Team struct {
 	ID             int64
 	Name           string
 	Description    string
-	BudgetNano     int64    // 团队共享周期预算上限（nanoUSD）；0 = 不限
-	BudgetPeriod   string   // "total" | "daily" | "monthly"
-	AllowedModels  []string // 允许访问的路由名、provider/model 或 provider/*；空 = 不限
-	KeyCount       int64    // 旗下虚拟 Key 总数（ListTeams 填充）
-	ActiveKeyCount int64    // 旗下启用中的虚拟 Key 数量
-	SpentNano      int64    // 当前预算周期累计已用（nanoUSD）
+	Budgets        VKeyBudgets // 团队共享四维预算上限（每日/每周/每月/累计，nanoUSD；0 = 该维度不限）
+	Spent          VKeyBudgets // 当前各周期已用成本（ListTeams / TeamSpentBudgets 填充）
+	AllowedModels  []string    // 允许访问的路由名、provider/model 或 provider/*；空 = 不限
+	KeyCount       int64       // 旗下虚拟 Key 总数（ListTeams 填充）
+	ActiveKeyCount int64       // 旗下启用中的虚拟 Key 数量
 	CreatedAt      int64
 	UpdatedAt      int64
 }
@@ -97,23 +96,18 @@ func validateTeamName(name string) (string, error) {
 	return name, nil
 }
 
-// UpsertTeam 创建或更新团队（按 name 幂等更新备注与团队级共享预算）。
+// UpsertTeam 创建或更新团队（按 name 幂等更新备注、四维共享预算与模型访问范围）。
 func (s *Store) UpsertTeam(ctx context.Context, t Team) (Team, error) {
 	name, err := validateTeamName(t.Name)
 	if err != nil {
 		return Team{}, err
 	}
-	if t.BudgetNano < 0 {
-		return Team{}, fmt.Errorf("团队预算上限不能为负数")
-	}
-	period, err := NormalizeBudgetPeriod(t.BudgetPeriod)
-	if err != nil {
-		return Team{}, err
+	if err := t.Budgets.Validate(); err != nil {
+		return Team{}, fmt.Errorf("团队%w", err)
 	}
 	now := time.Now().UnixMilli()
 	t.Name = name
 	t.Description = strings.TrimSpace(t.Description)
-	t.BudgetPeriod = period
 	t.AllowedModels = NormalizeAllowedModels(t.AllowedModels)
 	allowedJSON := marshalAllowedModels(t.AllowedModels)
 	if t.CreatedAt == 0 {
@@ -122,16 +116,23 @@ func (s *Store) UpsertTeam(ctx context.Context, t Team) (Team, error) {
 	t.UpdatedAt = now
 
 	err = s.q.QueryRowContext(ctx, `
-		INSERT INTO teams (name, description, budget_nano, budget_period, allowed_models, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO teams (
+			name, description,
+			budget_daily_nano, budget_weekly_nano, budget_monthly_nano, budget_total_nano,
+			allowed_models, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			description = excluded.description,
-			budget_nano = excluded.budget_nano,
-			budget_period = excluded.budget_period,
+			budget_daily_nano = excluded.budget_daily_nano,
+			budget_weekly_nano = excluded.budget_weekly_nano,
+			budget_monthly_nano = excluded.budget_monthly_nano,
+			budget_total_nano = excluded.budget_total_nano,
 			allowed_models = excluded.allowed_models,
 			updated_at = excluded.updated_at
 		RETURNING id, created_at, updated_at`,
-		t.Name, t.Description, t.BudgetNano, t.BudgetPeriod, allowedJSON, t.CreatedAt, t.UpdatedAt,
+		t.Name, t.Description,
+		t.Budgets.DailyNano, t.Budgets.WeeklyNano, t.Budgets.MonthlyNano, t.Budgets.TotalNano,
+		allowedJSON, t.CreatedAt, t.UpdatedAt,
 	).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return Team{}, fmt.Errorf("upsert team %s: %w", t.Name, err)
@@ -212,9 +213,13 @@ func (s *Store) GetTeamByName(ctx context.Context, name string) (Team, error) {
 	var t Team
 	var allowedRaw string
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, description, budget_nano, budget_period, allowed_models, created_at, updated_at
+		SELECT id, name, description,
+			budget_daily_nano, budget_weekly_nano, budget_monthly_nano, budget_total_nano,
+			allowed_models, created_at, updated_at
 		FROM teams WHERE name = ?`, strings.TrimSpace(name),
-	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw, &t.CreatedAt, &t.UpdatedAt)
+	).Scan(&t.ID, &t.Name, &t.Description,
+		&t.Budgets.DailyNano, &t.Budgets.WeeklyNano, &t.Budgets.MonthlyNano, &t.Budgets.TotalNano,
+		&allowedRaw, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Team{}, ErrTeamNotFound
 	}
@@ -230,9 +235,13 @@ func (s *Store) GetTeamByID(ctx context.Context, id int64) (Team, error) {
 	var t Team
 	var allowedRaw string
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, description, budget_nano, budget_period, allowed_models, created_at, updated_at
+		SELECT id, name, description,
+			budget_daily_nano, budget_weekly_nano, budget_monthly_nano, budget_total_nano,
+			allowed_models, created_at, updated_at
 		FROM teams WHERE id = ?`, id,
-	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw, &t.CreatedAt, &t.UpdatedAt)
+	).Scan(&t.ID, &t.Name, &t.Description,
+		&t.Budgets.DailyNano, &t.Budgets.WeeklyNano, &t.Budgets.MonthlyNano, &t.Budgets.TotalNano,
+		&allowedRaw, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Team{}, ErrTeamNotFound
 	}
@@ -243,10 +252,12 @@ func (s *Store) GetTeamByID(ctx context.Context, id int64) (Team, error) {
 	return t, nil
 }
 
-// ListTeams 列出所有团队，附带旗下 Key 计数与当前预算周期已用成本。
+// ListTeams 列出所有团队，附带旗下 Key 计数与当前四维周期已用成本。
 func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT t.id, t.name, t.description, t.budget_nano, t.budget_period, t.allowed_models,
+		SELECT t.id, t.name, t.description,
+			t.budget_daily_nano, t.budget_weekly_nano, t.budget_monthly_nano, t.budget_total_nano,
+			t.allowed_models,
 			t.created_at, t.updated_at,
 			COUNT(v.id) AS key_count,
 			COALESCE(SUM(CASE WHEN v.enabled = 1 THEN 1 ELSE 0 END), 0) AS active_key_count
@@ -262,7 +273,9 @@ func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 		var t Team
 		var allowedRaw string
 		if err := rows.Scan(
-			&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw,
+			&t.ID, &t.Name, &t.Description,
+			&t.Budgets.DailyNano, &t.Budgets.WeeklyNano, &t.Budgets.MonthlyNano, &t.Budgets.TotalNano,
+			&allowedRaw,
 			&t.CreatedAt, &t.UpdatedAt, &t.KeyCount, &t.ActiveKeyCount,
 		); err != nil {
 			rows.Close()
@@ -277,15 +290,14 @@ func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	}
 	rows.Close()
 
-	// 在 rows 关闭后再查询每团队当前周期成本（MaxOpenConns=1 下避免连接嵌套占用）。
+	// 在 rows 关闭后一次聚合每团队的四维周期已用成本（MaxOpenConns=1 下避免连接嵌套占用）。
 	now := time.Now()
 	for i := range out {
-		since := BudgetPeriodStart(out[i].BudgetPeriod, now)
-		spent, err := s.TeamCostSince(ctx, out[i].ID, since)
+		spent, err := s.TeamSpentBudgets(ctx, out[i].ID, now)
 		if err != nil {
 			return nil, err
 		}
-		out[i].SpentNano = spent
+		out[i].Spent = spent
 	}
 	return out, nil
 }
@@ -342,4 +354,27 @@ func (s *Store) TeamCostSince(ctx context.Context, teamID, since int64) (int64, 
 		return 0, fmt.Errorf("查 team 累计成本: %w", err)
 	}
 	return total, nil
+}
+
+// TeamSpentBudgets 单次 SQL 聚合查询指定团队在每日/每周/每月/累计四个窗口内的已用成本（nanoUSD）。
+func (s *Store) TeamSpentBudgets(ctx context.Context, teamID int64, now time.Time) (VKeyBudgets, error) {
+	dayStart := BudgetPeriodStart("daily", now)
+	weekStart := BudgetPeriodStart("weekly", now)
+	monthStart := BudgetPeriodStart("monthly", now)
+	var b VKeyBudgets
+	err := s.q.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN e.created_at >= ? THEN e.cost_nano ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN e.created_at >= ? THEN e.cost_nano ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN e.created_at >= ? THEN e.cost_nano ELSE 0 END), 0),
+			COALESCE(SUM(e.cost_nano), 0)
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		WHERE v.team_id = ?`,
+		dayStart, weekStart, monthStart, teamID,
+	).Scan(&b.DailyNano, &b.WeeklyNano, &b.MonthlyNano, &b.TotalNano)
+	if err != nil {
+		return VKeyBudgets{}, fmt.Errorf("查 team 四维成本: %w", err)
+	}
+	return b, nil
 }

@@ -444,19 +444,26 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 			allowed = []string{}
 		}
 		ps := portals[t.ID]
+		bd, bw, bm, bt := vkeyBudgetFields(t.Budgets)
+		sd, sw, sm, st := vkeyBudgetFields(t.Spent)
 		out[i] = map[string]any{
-			"id":               t.ID,
-			"name":             t.Name,
-			"description":      t.Description,
-			"budget_usd":       store.NanoToUSD(t.BudgetNano),
-			"budget_period":    t.BudgetPeriod,
-			"allowed_models":   allowed,
-			"key_count":        t.KeyCount,
-			"active_key_count": t.ActiveKeyCount,
-			"spent_usd":        store.NanoToUSD(t.SpentNano),
-			"portal":           portalStatusPayload(ps),
-			"created_at":       t.CreatedAt,
-			"updated_at":       t.UpdatedAt,
+			"id":                 t.ID,
+			"name":               t.Name,
+			"description":        t.Description,
+			"budget_daily_usd":   bd,
+			"budget_weekly_usd":  bw,
+			"budget_monthly_usd": bm,
+			"budget_total_usd":   bt,
+			"spent_daily_usd":    sd,
+			"spent_weekly_usd":   sw,
+			"spent_monthly_usd":  sm,
+			"spent_total_usd":    st,
+			"allowed_models":     allowed,
+			"key_count":          t.KeyCount,
+			"active_key_count":   t.ActiveKeyCount,
+			"portal":             portalStatusPayload(ps),
+			"created_at":         t.CreatedAt,
+			"updated_at":         t.UpdatedAt,
 		}
 	}
 	writeJSON(w, 200, out)
@@ -464,12 +471,14 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string   `json:"name"`
-		NewName       string   `json:"new_name"`
-		Description   string   `json:"description"`
-		BudgetUSD     float64  `json:"budget_usd"`
-		BudgetPeriod  string   `json:"budget_period"`
-		AllowedModels []string `json:"allowed_models"`
+		Name             string   `json:"name"`
+		NewName          string   `json:"new_name"`
+		Description      string   `json:"description"`
+		BudgetDailyUSD   float64  `json:"budget_daily_usd"`
+		BudgetWeeklyUSD  float64  `json:"budget_weekly_usd"`
+		BudgetMonthlyUSD float64  `json:"budget_monthly_usd"`
+		BudgetTotalUSD   float64  `json:"budget_total_usd"`
+		AllowedModels    []string `json:"allowed_models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		s.writeAPIError(w, 400, "invalid_json", err.Error())
@@ -481,13 +490,8 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 400, "missing_name", "name 必填")
 		return
 	}
-	if req.BudgetUSD < 0 {
-		s.writeAPIError(w, 400, "invalid_budget", "budget_usd 不能为负数")
-		return
-	}
-	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
-	if err != nil {
-		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
+	if req.BudgetDailyUSD < 0 || req.BudgetWeeklyUSD < 0 || req.BudgetMonthlyUSD < 0 || req.BudgetTotalUSD < 0 {
+		s.writeAPIError(w, 400, "invalid_budget", "团队预算上限不能为负数")
 		return
 	}
 	targetName := req.Name
@@ -500,10 +504,14 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 		targetName = renamed.Name
 	}
 	t, err := s.st.UpsertTeam(r.Context(), store.Team{
-		Name:          targetName,
-		Description:   req.Description,
-		BudgetNano:    store.USDToNano(req.BudgetUSD),
-		BudgetPeriod:  period,
+		Name:        targetName,
+		Description: req.Description,
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(req.BudgetDailyUSD),
+			WeeklyNano:  store.USDToNano(req.BudgetWeeklyUSD),
+			MonthlyNano: store.USDToNano(req.BudgetMonthlyUSD),
+			TotalNano:   store.USDToNano(req.BudgetTotalUSD),
+		},
 		AllowedModels: req.AllowedModels,
 	})
 	if err != nil {
@@ -514,14 +522,17 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 	if allowed == nil {
 		allowed = []string{}
 	}
+	bd, bw, bm, bt := vkeyBudgetFields(t.Budgets)
 	writeJSON(w, 200, map[string]any{
-		"id":             t.ID,
-		"name":           t.Name,
-		"description":    t.Description,
-		"budget_usd":     store.NanoToUSD(t.BudgetNano),
-		"budget_period":  t.BudgetPeriod,
-		"allowed_models": allowed,
-		"updated_at":     t.UpdatedAt,
+		"id":                 t.ID,
+		"name":               t.Name,
+		"description":        t.Description,
+		"budget_daily_usd":   bd,
+		"budget_weekly_usd":  bw,
+		"budget_monthly_usd": bm,
+		"budget_total_usd":   bt,
+		"allowed_models":     allowed,
+		"updated_at":         t.UpdatedAt,
 	})
 }
 

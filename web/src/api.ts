@@ -176,12 +176,17 @@ export interface TeamRow {
   id: number
   name: string
   description: string
-  budget_usd: number
-  budget_period: BudgetPeriod
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
+  spent_daily_usd: number
+  spent_weekly_usd: number
+  spent_monthly_usd: number
+  spent_total_usd: number
   allowed_models: string[]
   key_count: number
   active_key_count: number
-  spent_usd: number
   portal?: TeamPortalStatus
   created_at: number
   updated_at: number
@@ -191,8 +196,10 @@ export interface TeamInput {
   name: string
   new_name?: string
   description: string
-  budget_usd: number
-  budget_period: BudgetPeriod
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
   allowed_models: string[]
 }
 
@@ -349,9 +356,14 @@ export async function downloadPortalUsageCSV(
 export interface PortalTeam {
   name: string
   description: string
-  budget_usd: number
-  budget_period: BudgetPeriod
-  spent_usd: number
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
+  spent_daily_usd: number
+  spent_weekly_usd: number
+  spent_monthly_usd: number
+  spent_total_usd: number
   allowed_models: string[]
   key_count: number
 }

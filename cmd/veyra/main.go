@@ -89,7 +89,7 @@ func printUsage(w io.Writer) {
   veyra model list|enable|disable|remove
   veyra route add --name N [--kind K] [--strategy priority|weighted] [--desc D] --target P/M[:prio[:weight]]
   veyra route list|enable|disable|remove
-  veyra team add --name N [--desc D] [--budget-usd F] [--budget-period daily|weekly|monthly|total] [--allow R1,R2]
+  veyra team add --name N [--desc D] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F] [--allow R1,R2]
   veyra team list|remove
   veyra team portal enable|reset-password|reset-totp|disable|revoke|remove --name N [--password P]
   veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
@@ -451,8 +451,10 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		fs := flag.NewFlagSet("team add", flag.ContinueOnError)
 		name := fs.String("name", "", "团队/应用组名")
 		desc := fs.String("desc", "", "团队备注说明")
-		budgetUSD := fs.Float64("budget-usd", 0, "团队共享周期预算上限（美元，0=不限）")
-		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
+		bDaily := fs.Float64("budget-daily", 0, "团队每日共享预算上限（美元，0=不限）")
+		bWeekly := fs.Float64("budget-weekly", 0, "团队每周共享预算上限（美元，0=不限）")
+		bMonthly := fs.Float64("budget-monthly", 0, "团队每月共享预算上限（美元，0=不限）")
+		bTotal := fs.Float64("budget-total", 0, "团队累计共享预算上限（美元，0=不限）")
 		var allow stringListFlag
 		fs.Var(&allow, "allow", "允许访问的路由或模型（逗号分隔，空=不限，如 free,cn-deepseek,deepseek/*）")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -461,17 +463,29 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		if strings.TrimSpace(*name) == "" {
 			return fmt.Errorf("--name 必填")
 		}
+		if *bDaily < 0 || *bWeekly < 0 || *bMonthly < 0 || *bTotal < 0 {
+			return fmt.Errorf("团队预算上限不能为负数")
+		}
 		t, err := st.UpsertTeam(ctx, store.Team{
-			Name:          *name,
-			Description:   *desc,
-			BudgetNano:    store.USDToNano(*budgetUSD),
-			BudgetPeriod:  *budgetPeriod,
+			Name:        *name,
+			Description: *desc,
+			Budgets: store.VKeyBudgets{
+				DailyNano:   store.USDToNano(*bDaily),
+				WeeklyNano:  store.USDToNano(*bWeekly),
+				MonthlyNano: store.USDToNano(*bMonthly),
+				TotalNano:   store.USDToNano(*bTotal),
+			},
 			AllowedModels: []string(allow),
 		})
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "已登记团队 %s（budget=$%.4f / %s）\n", t.Name, store.NanoToUSD(t.BudgetNano), t.BudgetPeriod)
+		fmt.Fprintf(stdout, "已登记团队 %s（daily=$%.4f, weekly=$%.4f, monthly=$%.4f, total=$%.4f）\n",
+			t.Name,
+			store.NanoToUSD(t.Budgets.DailyNano),
+			store.NanoToUSD(t.Budgets.WeeklyNano),
+			store.NanoToUSD(t.Budgets.MonthlyNano),
+			store.NanoToUSD(t.Budgets.TotalNano))
 		return nil
 
 	case "list":
@@ -480,11 +494,15 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "TEAM\tKEYS\tSPENT($)\tBUDGET($)\tPERIOD\tDESCRIPTION")
+		fmt.Fprintln(tw, "TEAM\tKEYS\tDAILY($)\tWEEKLY($)\tMONTHLY($)\tTOTAL($)\tDESCRIPTION")
 		for _, t := range teams {
-			fmt.Fprintf(tw, "%s\t%d/%d\t%.4f\t%.4f\t%s\t%s\n",
+			fmt.Fprintf(tw, "%s\t%d/%d\t%.4f/%.4f\t%.4f/%.4f\t%.4f/%.4f\t%.4f/%.4f\t%s\n",
 				t.Name, t.ActiveKeyCount, t.KeyCount,
-				store.NanoToUSD(t.SpentNano), store.NanoToUSD(t.BudgetNano), t.BudgetPeriod, t.Description)
+				store.NanoToUSD(t.Spent.DailyNano), store.NanoToUSD(t.Budgets.DailyNano),
+				store.NanoToUSD(t.Spent.WeeklyNano), store.NanoToUSD(t.Budgets.WeeklyNano),
+				store.NanoToUSD(t.Spent.MonthlyNano), store.NanoToUSD(t.Budgets.MonthlyNano),
+				store.NanoToUSD(t.Spent.TotalNano), store.NanoToUSD(t.Budgets.TotalNano),
+				t.Description)
 		}
 		return tw.Flush()
 

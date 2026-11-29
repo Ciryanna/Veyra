@@ -3,7 +3,6 @@ import QRCode from 'qrcode'
 import {
   api,
   type AdminTeamPortalActionResp,
-  type BudgetPeriod,
   type ModelRow,
   type ProviderRow,
   type RouteRow,
@@ -37,14 +36,24 @@ import {
 } from '../components/ui'
 import { cn, fmtTime, fmtUSD } from '../lib/utils'
 
-const PERIOD_LABELS: Record<BudgetPeriod, string> = {
-  daily: '每日',
-  weekly: '每周',
-  monthly: '每月',
-  total: '累计',
+const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+
+interface TeamBudgetItem {
+  key: 'daily' | 'weekly' | 'monthly' | 'total'
+  label: string
+  spent: number
+  cap: number
 }
 
-const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+function getTeamBudgetItems(t: TeamRow): TeamBudgetItem[] {
+  const all: TeamBudgetItem[] = [
+    { key: 'daily', label: '每日', spent: t.spent_daily_usd, cap: t.budget_daily_usd },
+    { key: 'weekly', label: '每周', spent: t.spent_weekly_usd, cap: t.budget_weekly_usd },
+    { key: 'monthly', label: '每月', spent: t.spent_monthly_usd, cap: t.budget_monthly_usd },
+    { key: 'total', label: '累计', spent: t.spent_total_usd, cap: t.budget_total_usd },
+  ]
+  return all.filter((it) => it.cap > 0)
+}
 
 function purposeTone(purpose: string): BadgeTone {
   const p = purpose.toLowerCase()
@@ -102,8 +111,10 @@ export default function VKeys({
   const [editingTeam, setEditingTeam] = useState<TeamRow | null>(null)
   const [teamName, setTeamName] = useState('')
   const [teamDesc, setTeamDesc] = useState('')
-  const [teamBudget, setTeamBudget] = useState('')
-  const [teamPeriod, setTeamPeriod] = useState<BudgetPeriod>('monthly')
+  const [tDaily, setTDaily] = useState('')
+  const [tWeekly, setTWeekly] = useState('')
+  const [tMonthly, setTMonthly] = useState('')
+  const [tTotal, setTTotal] = useState('')
   const [teamAllowed, setTeamAllowed] = useState<string[]>([])
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
@@ -335,8 +346,10 @@ export default function VKeys({
     setEditingTeam(null)
     setTeamName('')
     setTeamDesc('')
-    setTeamBudget('')
-    setTeamPeriod('monthly')
+    setTDaily('')
+    setTWeekly('')
+    setTMonthly('')
+    setTTotal('')
     setTeamAllowed([])
     setTeamErr('')
     setTeamDrawerOpen(true)
@@ -347,8 +360,10 @@ export default function VKeys({
     setEditingTeam(t)
     setTeamName(t.name)
     setTeamDesc(t.description)
-    setTeamBudget(t.budget_usd > 0 ? String(t.budget_usd) : '')
-    setTeamPeriod(t.budget_period || 'monthly')
+    setTDaily(t.budget_daily_usd > 0 ? String(t.budget_daily_usd) : '')
+    setTWeekly(t.budget_weekly_usd > 0 ? String(t.budget_weekly_usd) : '')
+    setTMonthly(t.budget_monthly_usd > 0 ? String(t.budget_monthly_usd) : '')
+    setTTotal(t.budget_total_usd > 0 ? String(t.budget_total_usd) : '')
     setTeamAllowed(t.allowed_models ?? [])
     setTeamErr('')
     setTeamDrawerOpen(true)
@@ -367,9 +382,12 @@ export default function VKeys({
       setTeamErr('团队名称必填')
       return
     }
-    const b = parseNonNegNumber(teamBudget)
-    if (b === null) {
-      setTeamErr('共享预算需为非负数字（美元）')
+    const d = parseNonNegNumber(tDaily)
+    const w = parseNonNegNumber(tWeekly)
+    const m = parseNonNegNumber(tMonthly)
+    const tot = parseNonNegNumber(tTotal)
+    if (d === null || w === null || m === null || tot === null) {
+      setTeamErr('团队共享预算各项均需为非负数字（美元）')
       return
     }
     setBusy(true)
@@ -378,8 +396,10 @@ export default function VKeys({
         name: editingTeam ? editingTeam.name : trimmed,
         new_name: editingTeam && editingTeam.name !== trimmed ? trimmed : '',
         description: teamDesc.trim(),
-        budget_usd: b,
-        budget_period: teamPeriod,
+        budget_daily_usd: d,
+        budget_weekly_usd: w,
+        budget_monthly_usd: m,
+        budget_total_usd: tot,
         allowed_models: teamAllowed,
       })
       if (editingTeam && selectedTeam === editingTeam.name) {
@@ -704,14 +724,7 @@ export default function VKeys({
             {teams.map((t) => {
               const isEditingThis = teamDrawerOpen && editingTeam?.name === t.name
               const isFilteringThis = selectedTeam === t.name
-              const hasBudget = t.budget_usd > 0
-              const pct = hasBudget ? Math.min((t.spent_usd / t.budget_usd) * 100, 100) : 0
-              const barColor =
-                pct >= 100
-                  ? 'var(--e-danger)'
-                  : pct >= 80
-                    ? 'var(--e-warning)'
-                    : 'var(--e-primary)'
+              const budgetItems = getTeamBudgetItems(t)
 
               return (
                 <Card
@@ -775,26 +788,42 @@ export default function VKeys({
                       )}
                     </div>
 
-                    <div className="mt-3">
-                      <div className="flex items-center justify-between text-[12px]">
-                        <span className="text-[var(--e-muted)]">
-                          {PERIOD_LABELS[t.budget_period] ?? t.budget_period}共享预算
-                        </span>
-                        <span className="font-mono text-[var(--e-text)]">
-                          {hasBudget
-                            ? `${t.spent_usd > 0 ? fmtUSD(t.spent_usd) : '$0'} / ${fmtUSD(t.budget_usd)}`
-                            : t.spent_usd > 0
-                              ? `已用 ${fmtUSD(t.spent_usd)} · 不限`
+                    <div className="mt-3 flex flex-col gap-2">
+                      {budgetItems.length === 0 ? (
+                        <div className="flex items-center justify-between text-[12px]">
+                          <span className="text-[var(--e-muted)]">团队共享预算</span>
+                          <span className="font-mono text-[var(--e-text)]">
+                            {t.spent_total_usd > 0
+                              ? `累计已用 ${fmtUSD(t.spent_total_usd)} · 不限`
                               : '不限'}
-                        </span>
-                      </div>
-                      {hasBudget && (
-                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
-                          <div
-                            className="h-full rounded-full"
-                            style={{ width: `${pct}%`, backgroundColor: barColor }}
-                          />
+                          </span>
                         </div>
+                      ) : (
+                        budgetItems.map((it) => {
+                          const pct = Math.min((it.spent / it.cap) * 100, 100)
+                          const barColor =
+                            pct >= 100
+                              ? 'var(--e-danger)'
+                              : pct >= 80
+                                ? 'var(--e-warning)'
+                                : 'var(--e-primary)'
+                          return (
+                            <div key={it.key}>
+                              <div className="flex items-center justify-between text-[12px]">
+                                <span className="text-[var(--e-muted)]">{it.label}预算</span>
+                                <span className="font-mono text-[var(--e-text)]">
+                                  {it.spent > 0 ? fmtUSD(it.spent) : '$0'} / {fmtUSD(it.cap)}
+                                </span>
+                              </div>
+                              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{ width: `${pct}%`, backgroundColor: barColor }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })
                       )}
                     </div>
                   </div>
@@ -1044,25 +1073,50 @@ export default function VKeys({
               />
             </Field>
           </div>
-          <Field label="团队共享预算（USD）" hint="0 或留空 = 不限；超额返回 402">
-            <Input
-              value={teamBudget}
-              placeholder="50.00"
-              inputMode="decimal"
-              onChange={(e) => setTeamBudget(e.target.value)}
-            />
-          </Field>
-          <Field label="预算周期">
-            <Select
-              value={teamPeriod}
-              onChange={(e) => setTeamPeriod(e.target.value as BudgetPeriod)}
-            >
-              <option value="daily">每日（UTC 零点重置）</option>
-              <option value="weekly">每周（UTC 周一重置）</option>
-              <option value="monthly">每月（UTC 月初重置）</option>
-              <option value="total">累计总额</option>
-            </Select>
-          </Field>
+          <div className="sm:col-span-2">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-[var(--e-text)]">
+                团队共享预算上限（USD）
+              </span>
+              <span className="text-[11.5px] text-[var(--e-muted)]">
+                留空或 0 = 不限；四项可任意组合同时生效
+              </span>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="每日上限" hint="UTC 零点重置">
+                <Input
+                  value={tDaily}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTDaily(e.target.value)}
+                />
+              </Field>
+              <Field label="每周上限" hint="UTC 周一零点重置">
+                <Input
+                  value={tWeekly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTWeekly(e.target.value)}
+                />
+              </Field>
+              <Field label="每月上限" hint="UTC 每月 1 日重置">
+                <Input
+                  value={tMonthly}
+                  placeholder="50.00"
+                  inputMode="decimal"
+                  onChange={(e) => setTMonthly(e.target.value)}
+                />
+              </Field>
+              <Field label="累计上限" hint="历史总消费硬上限">
+                <Input
+                  value={tTotal}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTTotal(e.target.value)}
+                />
+              </Field>
+            </div>
+          </div>
 
           <div className="sm:col-span-2">
             <div className="flex items-center justify-between">

@@ -49,20 +49,35 @@ func (s *Server) vkeyGovernance(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		if vk.TeamID > 0 && vk.TeamBudgetNano > 0 {
-			since := store.BudgetPeriodStart(vk.TeamBudgetPeriod, now)
-			spent, err := s.st.TeamCostSince(r.Context(), vk.TeamID, since)
-			if err != nil {
-				s.log.Error("查询团队预算失败", "team", vk.TeamName, "app", vk.AppName, "err", err)
-				s.writeAPIError(w, http.StatusInternalServerError, "team_budget_check_failed", "团队预算校验失败")
-				return
+		if vk.TeamID > 0 {
+			teamChecks := []struct {
+				period string
+				label  string
+				cap    int64
+			}{
+				{"daily", "每日", vk.TeamBudgets.DailyNano},
+				{"weekly", "每周", vk.TeamBudgets.WeeklyNano},
+				{"monthly", "每月", vk.TeamBudgets.MonthlyNano},
+				{"total", "累计", vk.TeamBudgets.TotalNano},
 			}
-			if spent >= vk.TeamBudgetNano {
-				s.writeAPIError(w, http.StatusPaymentRequired, "team_budget_exceeded",
-					fmt.Sprintf("团队 %s 已达 %s 总预算上限（已用 $%.4f / 上限 $%.4f）",
-						vk.TeamName, vk.TeamBudgetPeriod,
-						store.NanoToUSD(spent), store.NanoToUSD(vk.TeamBudgetNano)))
-				return
+			for _, tc := range teamChecks {
+				if tc.cap <= 0 {
+					continue
+				}
+				since := store.BudgetPeriodStart(tc.period, now)
+				spent, err := s.st.TeamCostSince(r.Context(), vk.TeamID, since)
+				if err != nil {
+					s.log.Error("查询团队预算失败", "team", vk.TeamName, "app", vk.AppName, "period", tc.period, "err", err)
+					s.writeAPIError(w, http.StatusInternalServerError, "team_budget_check_failed", "团队预算校验失败")
+					return
+				}
+				if spent >= tc.cap {
+					s.writeAPIError(w, http.StatusPaymentRequired, "team_budget_exceeded",
+						fmt.Sprintf("团队 %s 已达%s总预算上限（已用 $%.4f / 上限 $%.4f）",
+							vk.TeamName, tc.label,
+							store.NanoToUSD(spent), store.NanoToUSD(tc.cap)))
+					return
+				}
 			}
 		}
 

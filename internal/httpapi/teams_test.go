@@ -52,15 +52,15 @@ func TestTeamsSharedBudgetAndAdminEndpoints(t *testing.T) {
 		return resp
 	}
 
-	// 1. 创建 alpha（共享预算 $1.00）与 beta（不限）团队
+	// 1. 创建 alpha（同时配置每日 $1.00 / 每周 $2.00 / 每月 $10.00 / 累计 $20.00 四维预算）与 beta（不限）团队
 	r := adminDo(http.MethodPut, "/admin/api/teams",
-		`{"name":"alpha","description":"业务组A","budget_usd":1.0,"budget_period":"monthly"}`)
+		`{"name":"alpha","description":"业务组A","budget_daily_usd":1.0,"budget_weekly_usd":2.0,"budget_monthly_usd":10.0,"budget_total_usd":20.0}`)
 	r.Body.Close()
 	if r.StatusCode != 200 {
 		t.Fatalf("PUT /admin/api/teams alpha 期望 200，实际 %d", r.StatusCode)
 	}
 	r = adminDo(http.MethodPut, "/admin/api/teams",
-		`{"name":"beta","description":"业务组B","budget_usd":0,"budget_period":"monthly"}`)
+		`{"name":"beta","description":"业务组B"}`)
 	r.Body.Close()
 	if r.StatusCode != 200 {
 		t.Fatalf("PUT /admin/api/teams beta 期望 200，实际 %d", r.StatusCode)
@@ -99,24 +99,27 @@ func TestTeamsSharedBudgetAndAdminEndpoints(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	// 3. alpha/prod 消耗 $1.00 后，同团队的 alpha/test 应被团队总预算拦下（402 team_budget_exceeded）
+	// 3. alpha/prod 消耗 $1.00 后，同团队的 alpha/test 应被每日总预算拦下（402 team_budget_exceeded）
 	if code, body := callChat(alphaProdKey); code != 200 {
 		t.Fatalf("alpha/prod 首次请求期望 200，实际 %d: %s", code, body)
 	}
-	if code, body := callChat(alphaTestKey); code != http.StatusPaymentRequired || !strings.Contains(body, "team_budget_exceeded") {
-		t.Fatalf("alpha/test 超团队预算期望 402 team_budget_exceeded，实际 %d: %s", code, body)
+	if code, body := callChat(alphaTestKey); code != http.StatusPaymentRequired || !strings.Contains(body, "team_budget_exceeded") || !strings.Contains(body, "每日") {
+		t.Fatalf("alpha/test 超团队每日预算期望 402 team_budget_exceeded，实际 %d: %s", code, body)
 	}
 	// beta/prod 不受 alpha 团队预算影响
 	if code, body := callChat(betaProdKey); code != 200 {
 		t.Fatalf("beta/prod 请求期望 200，实际 %d: %s", code, body)
 	}
 
-	// 4. 调高 alpha 团队预算至 $5.00 后，alpha/test 放行
+	// 4. 调高 alpha 每日预算至 $5.00（保留每周 $2.00）：第 2 次成功，累计达 $2.00 后第 3 次被每周预算拦下
 	r = adminDo(http.MethodPut, "/admin/api/teams",
-		`{"name":"alpha","description":"业务组A","budget_usd":5.0,"budget_period":"monthly"}`)
+		`{"name":"alpha","description":"业务组A","budget_daily_usd":5.0,"budget_weekly_usd":2.0,"budget_monthly_usd":10.0,"budget_total_usd":20.0}`)
 	r.Body.Close()
 	if code, body := callChat(alphaTestKey); code != 200 {
-		t.Fatalf("提额后 alpha/test 期望 200，实际 %d: %s", code, body)
+		t.Fatalf("提额每日后 alpha/test 期望 200，实际 %d: %s", code, body)
+	}
+	if code, body := callChat(alphaTestKey); code != http.StatusPaymentRequired || !strings.Contains(body, "team_budget_exceeded") || !strings.Contains(body, "每周") {
+		t.Fatalf("alpha/test 超团队每周预算期望 402 team_budget_exceeded，实际 %d: %s", code, body)
 	}
 
 	// 5. 验证按团队统计、团队下钻 stats/usage/export CSV
