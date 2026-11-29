@@ -5,6 +5,7 @@ import {
   IconLock,
   IconLogOut,
   IconMoon,
+  IconNetwork,
   IconRoute,
   IconServer,
   IconSun,
@@ -15,16 +16,18 @@ import { Alert, Button, Card, Field, Input, Toast } from './components/ui'
 import { VeyraLogo } from './components/VeyraLogo'
 import Dashboard from './pages/Dashboard'
 import Dimensions from './pages/Dimensions'
+import Nodes from './pages/Nodes'
 import PortalApp from './pages/PortalApp'
 import Providers from './pages/Providers'
 import Routes from './pages/Routes'
 import VKeys from './pages/VKeys'
 import { cn } from './lib/utils'
 
-type Tab = 'dashboard' | 'vkeys' | 'providers' | 'routes' | 'dimensions'
+type Tab = 'dashboard' | 'nodes' | 'vkeys' | 'providers' | 'routes' | 'dimensions'
 
 const TABS: Array<{ id: Tab; label: string; mobileLabel: string; icon: typeof IconChart }> = [
   { id: 'dashboard', label: '用量总览', mobileLabel: '总览', icon: IconChart },
+  { id: 'nodes', label: '集群节点', mobileLabel: '节点', icon: IconNetwork },
   { id: 'vkeys', label: '团队与 Key', mobileLabel: '团队', icon: IconUsers },
   { id: 'providers', label: 'Providers', mobileLabel: '上游', icon: IconServer },
   { id: 'routes', label: '路由', mobileLabel: '路由', icon: IconRoute },
@@ -331,7 +334,7 @@ export default function App() {
 
         <nav
           aria-label="移动端导航"
-          className="grid grid-cols-5 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
+          className="grid grid-cols-6 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
         >
           {TABS.map((t) => {
             const Icon = t.icon
@@ -383,6 +386,7 @@ export default function App() {
               onNotify={onNotify}
             />
           )}
+          {tab === 'nodes' && <Nodes onError={onApiError} onNotify={onNotify} />}
           {tab === 'vkeys' && (
             <VKeys
               onError={onApiError}

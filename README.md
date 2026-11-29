@@ -13,7 +13,7 @@
 - **透传优先**：网关不改写协议体（OpenAI chat 只动 `model` 与 `stream_options`；Gemini 连 body 都不动），没有转换损耗，上游错误原样透传。
 - **BYOK 专用**：全部上游凭证都是 API Key，没有订阅、没有分发，只给你的应用用——每个应用签发一个虚拟 Key（vkey），按应用看用量与成本。
 - **单二进制**：Go + `modernc.org/sqlite`（纯静态、无 CGO）+ `go:embed` 内嵌 Web 控制台。一个可执行文件 + 一个 SQLite 文件就是全部部署物。
-- **双节点级联**：国内主节点 + 国外出口节点（Tailscale 组网），国外 API 的真实凭证只存在出口节点。
+- **主机 + 无限副机 Mesh 集群**：一号机为主机（唯一数据库、管理控制台与全部加密上游密钥）；二/三/四号副机全无库内存运行，经 Tailscale 自动拉取加密快照并支持直连任意节点的 Mesh 出站与就近业务接入，零双份配置、零占位记录。
 
 ## 快速开始
 
@@ -64,7 +64,9 @@ curl http://localhost:8080/v1/chat/completions \
 
 ```
 veyra serve                                启动网关
-veyra provider add --name N --kind K --base-url U --api-key K [--region R]
+veyra node add --id ID --name N [--internal-url U] [--public-url U] [--ingress]
+veyra node list|rotate-token|remove
+veyra provider add --name N --kind K --base-url U --api-key K [--node ID] [--region R]
 veyra provider list|enable|disable|remove
 veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
 veyra model list|enable|disable|remove
@@ -95,8 +97,12 @@ veyra crypto migrate
 | `VEYRA_DB` | `veyra.db` | SQLite 文件路径 |
 | `VEYRA_ENV` | `prod` | `dev` 输出文本日志 + debug 级别 |
 | `VEYRA_ADMIN_TOKEN` | 空 | 管理端令牌；**空 = 不注册管理路由**（纯转发面） |
-| `VEYRA_ROLE` | `standalone` | `primary`｜`egress`｜`standalone`，见下节 |
-| `VEYRA_EGRESS_URL` / `VEYRA_EGRESS_KEY` | 空 | primary 节点的出口地址与节点 vkey |
+| `VEYRA_ROLE` | `standalone` | `hub`（主机）｜`worker`（无库副机）｜`standalone`（兼容 `primary`/`egress`） |
+| `VEYRA_NODE_ID` | 主机 `node-1` | 当前节点 ID；副机必填（如 `node-2`、`jp-edge`） |
+| `VEYRA_HUB_URL` / `VEYRA_NODE_TOKEN` | 空 | 副机连接主机内网口基址与一次性签发的 `vn-...` 节点令牌 |
+| `VEYRA_INTERNAL_LISTEN` / `VEYRA_INTERNAL_URL` | 副机 `:9090` | 节点 Tailscale 内网监听端口与本机对外宣告的 Tailscale 内网基址 |
+| `VEYRA_SYNC_INTERVAL` | `10s` | 副机从主机同步只读内存快照的周期 |
+| `VEYRA_EGRESS_URL` / `VEYRA_EGRESS_KEY` | 空 | 旧版 `primary` 节点兼容参数 |
 | `VEYRA_CB_THRESHOLD` | `5` | 上游连续失败熔断阈值（仅计网络错误与 `502`/`503`/`504`；`0` 关闭熔断） |
 | `VEYRA_CB_COOLDOWN` | `30s` | 熔断冷却时长，到期进入半开放行单个探测请求 |
 | `VEYRA_RETRY_MAX` | `1` | 首字节前瞬时网络错误最大重试次数（`0`–`3`；已收到响应或进入 SSE 后绝不重试） |
@@ -104,37 +110,43 @@ veyra crypto migrate
 
 配置只走环境变量；providers/models/vkeys 等业务数据一律进 SQLite（CLI/UI 管理）。
 
-## 双节点级联（国内外）
+## 多节点 Mesh 集群（一号机主机 + 无限副机扩展）
 
 ```
-应用 ──国内──> primary ──Tailscale──> egress ──直连──> 国外上游
-                │
-                └──直连──> 国内上游（region=domestic）
+客户端/应用 ──> 任意已开启接入的节点（主机或副机，共享同一套团队/预算/vk 密钥）
+                 │
+                 ├── 命中本节点 Provider ──> 本机直接出站调用上游
+                 └── 命中其他节点 Provider ──Tailscale直连──> 目标节点 /internal/relay ──> 上游
 ```
 
-两台机器跑**同一个二进制**，仅环境变量不同：
+- **主机（`node-1`）**：托管 SQLite、管理控制台与全部加密上游密钥（AES-256-GCM 静态加密）；可随时通过控制台或 `veyra node add` 添加 `node-2`、`node-3`…
+- **副机（`VEYRA_ROLE=worker`）**：**零 SQLite、零本地控制台、零管理暴露面**。启动后每 10s 从主机拉取只读内存快照（`X-Veyra-*` 白名单、四维预算、路由与解密后的上游凭据），本地 0ms 鉴权计费，每 2s 将 `usage_events` 异步批量回传主机入库。
+- **按需对外接入**：每台节点均可在主机「集群节点」面板独立开关「对外 API 接入（`ingress_enabled`）」——关闭时该节点对外返回 503，但仍保留 `/internal/relay` 供其他节点经内网调它出站。
 
 ```bash
-# 国外出口节点（就是一个标准 Veyra）
-VEYRA_ROLE=egress ./veyra serve
-
-# 国外侧：登记真实凭证（只存在这台机器的库里）
-veyra provider add --name openai --base-url https://api.openai.com/v1 --api-key sk-xxx --region overseas
-veyra provider add --name typesafe --kind systemone --base-url https://api.typesafe.ai/v1 --api-key ts-xxx --region overseas
-veyra team add --name nodes --desc "级联节点"
-veyra vkey add --team nodes --app primary-node  # 给主节点的 vkey
-
-# 国内主节点
-VEYRA_ROLE=primary \
-VEYRA_EGRESS_URL=http://<egress的Tailscale地址>:8080 \
-VEYRA_EGRESS_KEY=<节点vkey> \
+# 1. 主机（一号机）启动，物理拆分公网业务/门户口与内网超管/集群内部口
+VEYRA_ROLE=hub \
+VEYRA_LISTEN=:8080 \
+VEYRA_ADMIN_LISTEN=100.64.0.1:8081 \
+VEYRA_INTERNAL_URL=http://100.64.0.1:8081 \
+VEYRA_ADMIN_TOKEN=<超管令牌> \
+VEYRA_CRYPTO_KEY=<静态加密主口令> \
 ./veyra serve
 
-# 国内侧：同名 provider 只登记占位（region 必须也是 overseas）
-veyra provider add --name openai --base-url http://placeholder.invalid/v1 --api-key placeholder --region overseas
-```
+# 2. 在主机登记二号机、并将需要海外出口的 Provider 分配到 node-2
+./veyra node add --id node-2 --name "二号机 · 东京" --internal-url http://100.64.0.2:9090 --ingress
+./veyra provider add --name openai --base-url https://api.openai.com/v1 --api-key sk-xxx --node node-2
 
-改道规则：`region=overseas` 的 provider 在 primary 上自动改道经 egress 出国（所有协议端点都生效）；`domestic` 直连。模型互路由：应用只管请求 `openai/gpt-5` 或 `deepseek/deepseek-chat`，走国内还是出国由 provider 的 region 决定。成本在配置了价格的那一跳记录——egress 中转不重复计费，价格表配在你想看账的那台机器上即可。
+# 3. 在东京机器启动无库副机（即使不开放公网业务口，也可设 VEYRA_LISTEN=off 只作内网出口）
+VEYRA_ROLE=worker \
+VEYRA_NODE_ID=node-2 \
+VEYRA_HUB_URL=http://100.64.0.1:8081 \
+VEYRA_NODE_TOKEN=vn-... \
+VEYRA_INTERNAL_LISTEN=100.64.0.2:9090 \
+VEYRA_INTERNAL_URL=http://100.64.0.2:9090 \
+VEYRA_LISTEN=:8080 \
+./veyra serve
+```
 
 ## 公网部署：双监听隔离与团队门户
 

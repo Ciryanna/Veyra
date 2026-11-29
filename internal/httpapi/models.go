@@ -8,12 +8,12 @@ import (
 // 并按当前虚拟 Key 所属团队的 allowed_models 权限过滤。
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	vk := CurrentVKey(r.Context())
-	routes, err := s.st.ListEnabledRoutes(r.Context())
+	routes, err := s.data.ListEnabledRoutes(r.Context())
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "list_routes", err.Error())
 		return
 	}
-	models, err := s.st.ListModels(r.Context())
+	models, err := s.data.ListModels(r.Context())
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "list_models", err.Error())
 		return

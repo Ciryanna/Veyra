@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, type ModelRow, type ProviderInput, type ProviderRow } from '../api'
+import { api, listNodes, type ModelRow, type NodeRow, type ProviderInput, type ProviderRow } from '../api'
 import { IconChevronRight, IconPlus, IconSearch, IconShield } from '../components/icons'
 import {
   Alert,
@@ -21,6 +21,7 @@ const EMPTY_PROVIDER: ProviderInput = {
   base_url: '',
   api_key: '',
   region: 'domestic',
+  node_id: 'node-1',
 }
 
 function parsePrice(s: string): number | null {
@@ -39,8 +40,9 @@ export default function Providers({
 }) {
   const [rows, setRows] = useState<ProviderRow[]>([])
   const [models, setModels] = useState<ModelRow[]>([])
+  const [nodes, setNodes] = useState<NodeRow[]>([])
   const [query, setQuery] = useState('')
-  const [regionFilter, setRegionFilter] = useState<'all' | 'domestic' | 'overseas'>('all')
+  const [nodeFilter, setNodeFilter] = useState<string>('all')
 
   // 右侧抽屉状态：新建上游 或 查看/编辑已有上游（含白名单模型 + 基础配置双页签）
   const [drawerMode, setDrawerMode] = useState<'closed' | 'create' | 'detail'>('closed')
@@ -64,12 +66,14 @@ export default function Providers({
 
   const load = useCallback(async () => {
     try {
-      const [ps, ms] = await Promise.all([
+      const [ps, ms, ns] = await Promise.all([
         api<ProviderRow[]>('GET', '/admin/api/providers'),
         api<ModelRow[]>('GET', '/admin/api/models'),
+        listNodes(),
       ])
       setRows(ps)
       setModels(ms)
+      setNodes(ns)
     } catch (e) {
       onError(e)
     }
@@ -92,13 +96,14 @@ export default function Providers({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return rows.filter((p) => {
-      if (regionFilter !== 'all' && p.region !== regionFilter) return false
+      const nid = p.node_id || 'node-1'
+      if (nodeFilter !== 'all' && nid !== nodeFilter) return false
       if (q && !p.name.toLowerCase().includes(q) && !p.base_url.toLowerCase().includes(q)) {
         return false
       }
       return true
     })
-  }, [rows, query, regionFilter])
+  }, [rows, query, nodeFilter])
 
   const selectedProvider = useMemo(
     () => (selectedName ? (rows.find((r) => r.name === selectedName) ?? null) : null),
@@ -128,12 +133,14 @@ export default function Providers({
   function openDetail(p: ProviderRow, tab: 'whitelist' | 'config' = 'whitelist') {
     setSelectedName(p.name)
     setDetailTab(tab)
+    const nid = p.node_id || 'node-1'
     setForm({
       name: p.name,
       kind: p.kind,
       base_url: p.base_url,
       api_key: '',
       region: p.region,
+      node_id: nid,
     })
     setErr('')
     resetModelForm()
@@ -300,7 +307,7 @@ export default function Providers({
             <Badge tone="outline">{models.filter((m) => m.enabled).length} 白名单模型</Badge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            管理 BYOK 上游凭证、区域与每个 Provider 严格允许调用的模型白名单；点击任意行在右侧展开编辑
+            管理 BYOK 上游凭证、出站节点分配与每个 Provider 严格允许调用的模型白名单；点击任意行在右侧展开编辑
           </p>
         </div>
 
@@ -329,13 +336,12 @@ export default function Providers({
               className="pl-9"
             />
           </div>
-          <Segmented<'all' | 'domestic' | 'overseas'>
-            value={regionFilter}
-            onChange={setRegionFilter}
+          <Segmented<string>
+            value={nodeFilter}
+            onChange={setNodeFilter}
             options={[
-              { value: 'all', label: '全部区域' },
-              { value: 'domestic', label: '国内直连' },
-              { value: 'overseas', label: '国外出口' },
+              { value: 'all', label: '全部节点' },
+              ...nodes.map((n) => ({ value: n.id, label: n.name })),
             ]}
           />
         </div>
@@ -360,7 +366,7 @@ export default function Providers({
                 <tr>
                   <th>名称</th>
                   <th>协议</th>
-                  <th>区域</th>
+                  <th>出站节点</th>
                   <th>白名单模型</th>
                   <th>Base URL</th>
                   <th>状态</th>
@@ -392,8 +398,8 @@ export default function Providers({
                           <Badge tone="outline">{p.kind}</Badge>
                         </td>
                         <td className="whitespace-nowrap">
-                          <Badge tone={p.region === 'overseas' ? 'accent' : 'outline'}>
-                            {p.region === 'overseas' ? '国外' : '国内'}
+                          <Badge tone={(p.node_id || 'node-1') === 'node-1' ? 'primary' : 'accent'}>
+                            {p.node_name || p.node_id || 'node-1'}
                           </Badge>
                         </td>
                         <td className="whitespace-nowrap">
@@ -459,7 +465,7 @@ export default function Providers({
             ? '名称同时作为直连路由前缀（如 deepseek/deepseek-chat），登记后可立即添加白名单模型。'
             : detailTab === 'whitelist'
               ? '只有处于「放行」状态的白名单模型才允许直连调用或加入虚拟路由。'
-              : '修改上游连接地址、协议或区域；API Key 留空则保持原有密钥不变。'
+              : '修改上游连接地址、协议或出站节点；API Key 留空则保持原有密钥不变。'
         }
         width="max-w-[600px]"
         onClose={closeDrawer}
@@ -685,13 +691,27 @@ export default function Providers({
                   <option value="systemone">systemone (TypeSafe Jev)</option>
                 </Select>
               </Field>
-              <Field label="区域" hint="primary 模式下国外上游经 egress 转发">
+              <Field label="出站节点" hint="该上游真实出站并发起 HTTP 请求的节点（直连本机或跨机 Mesh 中继）">
                 <Select
-                  value={form.region}
-                  onChange={(e) => setForm({ ...form, region: e.target.value })}
+                  value={form.node_id ?? 'node-1'}
+                  onChange={(e) => {
+                    const nid = e.target.value
+                    setForm({
+                      ...form,
+                      node_id: nid,
+                      region: nid === 'node-1' ? 'domestic' : 'overseas',
+                    })
+                  }}
                 >
-                  <option value="domestic">国内（直连）</option>
-                  <option value="overseas">国外（可级联出口）</option>
+                  {nodes.length === 0 ? (
+                    <option value="node-1">一号机（主机） (node-1)</option>
+                  ) : (
+                    nodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.name} ({n.id}){n.enabled ? '' : ' [已停用]'}
+                      </option>
+                    ))
+                  )}
                 </Select>
               </Field>
               <Field

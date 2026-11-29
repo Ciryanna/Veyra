@@ -102,6 +102,8 @@ export interface ProviderRow {
   base_url: string
   api_key_masked: string
   region: string
+  node_id?: string
+  node_name?: string
   enabled: boolean
   created_at: number
   updated_at: number
@@ -113,7 +115,63 @@ export interface ProviderInput {
   base_url: string
   api_key?: string
   region: string
+  node_id?: string
 }
+
+export interface NodeRow {
+  id: string
+  name: string
+  description: string
+  is_hub: boolean
+  internal_url: string
+  public_url: string
+  ingress_enabled: boolean
+  enabled: boolean
+  status: 'hub' | 'online' | 'offline' | string
+  last_rtt_ms: number
+  last_seen_at: number
+  version: string
+  provider_count: number
+  circuit_state: 'closed' | 'open' | 'half-open' | string
+  created_at: number
+  updated_at: number
+}
+
+export interface CreateNodeInput {
+  id: string
+  name: string
+  description?: string
+  internal_url?: string
+  public_url?: string
+  ingress_enabled: boolean
+}
+
+export interface CreateNodeResult {
+  token: string
+  node: NodeRow
+}
+
+export interface UpdateNodeInput {
+  id: string
+  name?: string
+  description?: string
+  internal_url?: string
+  public_url?: string
+  ingress_enabled?: boolean
+  enabled?: boolean
+}
+
+export const listNodes = () => api<NodeRow[]>('GET', '/admin/api/nodes')
+export const createNode = (body: CreateNodeInput) =>
+  api<CreateNodeResult>('POST', '/admin/api/nodes', body)
+export const updateNode = (body: UpdateNodeInput) =>
+  api<NodeRow>('PUT', '/admin/api/nodes', body)
+export const rotateNodeToken = (id: string) =>
+  api<CreateNodeResult>('POST', '/admin/api/nodes/rotate-token', { id })
+export const probeNodes = (id?: string) =>
+  api<{ nodes: NodeRow[] }>('POST', '/admin/api/nodes/probe', id ? { id } : {})
+export const deleteNode = (id: string) =>
+  api<{ deleted: string }>('DELETE', `/admin/api/nodes?id=${encodeURIComponent(id)}`)
 
 export interface ModelRow {
   provider: string

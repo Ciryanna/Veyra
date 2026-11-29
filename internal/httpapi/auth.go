@@ -47,7 +47,7 @@ func (s *Server) vkeyAuth(next http.HandlerFunc) http.HandlerFunc {
 				"缺少凭证（Authorization: Bearer / x-api-key / x-goog-api-key）")
 			return
 		}
-		v, err := s.st.FindVKeyByHash(r.Context(), store.HashVKey(key))
+		v, err := s.data.FindVKeyByHash(r.Context(), store.HashVKey(key))
 		if err != nil {
 			// 不存在与禁用同错，避免向探测者泄露应用清单。
 			s.writeAPIError(w, http.StatusUnauthorized, "invalid_api_key", "虚拟 key 无效或已禁用")
@@ -59,7 +59,7 @@ func (s *Server) vkeyAuth(next http.HandlerFunc) http.HandlerFunc {
 			go func(id int64) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				_ = s.st.TouchLastUsed(ctx, id)
+				_ = s.data.TouchLastUsed(ctx, id)
 			}(v.ID)
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), vkeyCtxKey, v)))

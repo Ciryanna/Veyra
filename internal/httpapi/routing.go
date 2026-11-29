@@ -39,7 +39,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 	}
 
 	// 1. 尝试匹配虚拟路由
-	route, err := s.st.GetRouteByName(ctx, reqModel)
+	route, err := s.data.GetRouteByName(ctx, reqModel)
 	if err == nil {
 		if !vk.AllowsTarget(route.Name, "", "") {
 			return nil, &apiErr{
@@ -55,7 +55,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 				msg:    fmt.Sprintf("路由 %s 为 %s 协议，当前端点需要 %s 协议", route.Name, route.Kind, requiredKind),
 			}
 		}
-		cands, cerr := s.st.ResolveRouteCandidates(ctx, route.ID)
+		cands, cerr := s.data.ResolveRouteCandidates(ctx, route.ID)
 		if cerr != nil {
 			if errors.Is(cerr, store.ErrCryptoKeyRequired) || errors.Is(cerr, store.ErrCryptoDecryptFailed) {
 				return nil, &apiErr{status: http.StatusInternalServerError, code: "provider_key_decrypt_failed", msg: cerr.Error()}
@@ -82,7 +82,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 	providerName, modelName, hasSlash := strings.Cut(reqModel, "/")
 	var p store.Provider
 	if hasSlash && providerName != "" && modelName != "" {
-		p, err = s.st.GetProviderByName(ctx, providerName)
+		p, err = s.data.GetProviderByName(ctx, providerName)
 		if err != nil {
 			if errors.Is(err, store.ErrCryptoKeyRequired) || errors.Is(err, store.ErrCryptoDecryptFailed) {
 				return nil, &apiErr{status: http.StatusInternalServerError, code: "provider_key_decrypt_failed", msg: err.Error()}
@@ -95,7 +95,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 		}
 	} else if allowSoleKind && requiredKind == "gemini" {
 		modelName = reqModel
-		p, err = s.st.GetGeminiProvider(ctx)
+		p, err = s.data.GetGeminiProvider(ctx)
 		if err != nil {
 			if errors.Is(err, store.ErrCryptoKeyRequired) || errors.Is(err, store.ErrCryptoDecryptFailed) {
 				return nil, &apiErr{status: http.StatusInternalServerError, code: "provider_key_decrypt_failed", msg: err.Error()}
@@ -108,7 +108,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 		}
 	} else if allowSoleKind && requiredKind == "systemone" {
 		modelName = reqModel
-		p, err = s.st.GetSystemOneProvider(ctx)
+		p, err = s.data.GetSystemOneProvider(ctx)
 		if err != nil {
 			if errors.Is(err, store.ErrCryptoKeyRequired) || errors.Is(err, store.ErrCryptoDecryptFailed) {
 				return nil, &apiErr{status: http.StatusInternalServerError, code: "provider_key_decrypt_failed", msg: err.Error()}
@@ -145,7 +145,7 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 	}
 
 	// 严格白名单校验：仅放行已登记且启用中的白名单模型
-	mm, err := s.st.GetModel(ctx, p.Name, modelName)
+	mm, err := s.data.GetModel(ctx, p.Name, modelName)
 	if errors.Is(err, store.ErrModelNotFound) {
 		return nil, &apiErr{
 			status: http.StatusForbidden,
@@ -238,7 +238,7 @@ func (s *Server) executePlan(
 		if err != nil {
 			return nil, cand, err
 		}
-		resp, callErr := s.doUpstreamWithHeaders(ctx, cand.Provider.Name, spec.method, spec.url, spec.headers, spec.body)
+		resp, callErr := s.doUpstreamForTarget(ctx, cand.Provider.NodeID, cand.Provider.Name, spec.method, spec.url, spec.headers, spec.body)
 		if callErr != nil {
 			lastErr = callErr
 			if i < len(plan.candidates)-1 && ctx.Err() == nil {

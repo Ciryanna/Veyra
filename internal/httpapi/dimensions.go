@@ -30,7 +30,7 @@ func (s *Server) enabledDimensionKeys(ctx context.Context) map[string]bool {
 	}
 	s.dimMu.RUnlock()
 
-	keys, err := s.st.ListEnabledDimensionKeys(ctx)
+	keys, err := s.data.ListEnabledDimensionKeys(ctx)
 	if err != nil {
 		s.log.Warn("读取启用统计维度失败", "err", err)
 		return nil

@@ -223,7 +223,7 @@ func (s *Store) GetRouteByName(ctx context.Context, name string) (Route, error) 
 // 自动解密上游 APIKey，按 priority ASC, id ASC 排好序。
 func (s *Store) ResolveRouteCandidates(ctx context.Context, routeID int64) ([]ResolvedCandidate, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT p.id, p.name, p.kind, p.base_url, p.api_key, p.region, p.enabled, p.created_at, p.updated_at,
+		SELECT p.id, p.name, p.kind, p.base_url, p.api_key, p.region, p.node_id, p.enabled, p.created_at, p.updated_at,
 			m.id, m.provider_id, p.name, m.name, m.upstream_model, m.price_in_nano, m.price_out_nano, m.enabled,
 			rt.priority, rt.weight
 		FROM route_targets rt
@@ -241,7 +241,7 @@ func (s *Store) ResolveRouteCandidates(ctx context.Context, routeID int64) ([]Re
 		var c ResolvedCandidate
 		if err := rows.Scan(
 			&c.Provider.ID, &c.Provider.Name, &c.Provider.Kind, &c.Provider.BaseURL, &c.Provider.APIKey,
-			&c.Provider.Region, &c.Provider.Enabled, &c.Provider.CreatedAt, &c.Provider.UpdatedAt,
+			&c.Provider.Region, &c.Provider.NodeID, &c.Provider.Enabled, &c.Provider.CreatedAt, &c.Provider.UpdatedAt,
 			&c.Model.ID, &c.Model.ProviderID, &c.Model.ProviderName, &c.Model.Name, &c.Model.UpstreamModel,
 			&c.Model.PriceInNano, &c.Model.PriceOutNano, &c.Model.Enabled,
 			&c.Priority, &c.Weight,

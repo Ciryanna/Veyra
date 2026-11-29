@@ -34,7 +34,7 @@ func (s *Server) vkeyGovernance(next http.HandlerFunc) http.HandlerFunc {
 				continue
 			}
 			since := store.BudgetPeriodStart(c.period, now)
-			spent, err := s.st.VKeyCostSince(r.Context(), vk.ID, since)
+			spent, err := s.data.VKeyCostSince(r.Context(), vk.ID, since)
 			if err != nil {
 				s.log.Error("查询应用预算失败", "app", vk.AppName, "period", c.period, "err", err)
 				s.writeAPIError(w, http.StatusInternalServerError, "budget_check_failed", "预算校验失败")
@@ -65,7 +65,7 @@ func (s *Server) vkeyGovernance(next http.HandlerFunc) http.HandlerFunc {
 					continue
 				}
 				since := store.BudgetPeriodStart(tc.period, now)
-				spent, err := s.st.TeamCostSince(r.Context(), vk.TeamID, since)
+				spent, err := s.data.TeamCostSince(r.Context(), vk.TeamID, since)
 				if err != nil {
 					s.log.Error("查询团队预算失败", "team", vk.TeamName, "app", vk.AppName, "period", tc.period, "err", err)
 					s.writeAPIError(w, http.StatusInternalServerError, "team_budget_check_failed", "团队预算校验失败")

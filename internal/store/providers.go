@@ -15,39 +15,55 @@ var ErrProviderNotFound = errors.New("provider 不存在")
 type Provider struct {
 	ID        int64
 	Name      string
-	Kind      string // "openai-compat" | "systemone"
+	Kind      string // "openai-compat" | "systemone" | "anthropic" | "gemini"
 	BaseURL   string // 不含尾斜杠
 	APIKey    string
-	Region    string // "domestic" | "overseas"，M3 级联路由依据
+	Region    string // "domestic" | "overseas"，兼容旧配置保留
+	NodeID    string // 绑定的出站节点 ID（默认 "node-1" 主机）
 	Enabled   bool
 	CreatedAt int64
 	UpdatedAt int64
 }
 
 // UpsertProvider 按 name 插入或更新（重复 add = 更新连接信息并重新启用）。
-// 这是 CLI 的唯一写入口，语义是"我给你的是可用的"。
+// 这是 CLI/UI 的统一写入口，语义是"我给你的是可用的"。
 func (s *Store) UpsertProvider(ctx context.Context, p Provider) (Provider, error) {
 	now := time.Now().UnixMilli()
 	if p.CreatedAt == 0 {
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
+	if p.NodeID == "" {
+		p.NodeID = HubNodeID
+	} else if p.NodeID != HubNodeID {
+		if _, err := s.GetNode(ctx, p.NodeID); err != nil {
+			return Provider{}, fmt.Errorf("绑定节点 %s 失败: %w", p.NodeID, err)
+		}
+	}
+	if p.Region == "" {
+		if p.NodeID == HubNodeID {
+			p.Region = "domestic"
+		} else {
+			p.Region = "overseas"
+		}
+	}
 	storedKey, err := s.encryptSecret(p.APIKey)
 	if err != nil {
 		return Provider{}, fmt.Errorf("加密 provider %s api_key: %w", p.Name, err)
 	}
 	err = s.q.QueryRowContext(ctx, `
-		INSERT INTO providers (name, kind, base_url, api_key, region, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO providers (name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			kind = excluded.kind,
 			base_url = excluded.base_url,
 			api_key = excluded.api_key,
 			region = excluded.region,
+			node_id = excluded.node_id,
 			enabled = 1,
 			updated_at = excluded.updated_at
 		RETURNING id, created_at, updated_at`,
-		p.Name, p.Kind, p.BaseURL, storedKey, p.Region, p.Enabled, p.CreatedAt, p.UpdatedAt,
+		p.Name, p.Kind, p.BaseURL, storedKey, p.Region, p.NodeID, p.Enabled, p.CreatedAt, p.UpdatedAt,
 	).Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return Provider{}, fmt.Errorf("upsert provider %s: %w", p.Name, err)
@@ -59,9 +75,9 @@ func (s *Store) UpsertProvider(ctx context.Context, p Provider) (Provider, error
 func (s *Store) GetProviderByNameAny(ctx context.Context, name string) (Provider, error) {
 	var p Provider
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, kind, base_url, api_key, region, enabled, created_at, updated_at
+		SELECT id, name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at
 		FROM providers WHERE name = ?`, name,
-	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.NodeID, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrProviderNotFound
 	}
@@ -79,9 +95,9 @@ func (s *Store) GetProviderByNameAny(ctx context.Context, name string) (Provider
 func (s *Store) GetProviderByName(ctx context.Context, name string) (Provider, error) {
 	var p Provider
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, kind, base_url, api_key, region, enabled, created_at, updated_at
+		SELECT id, name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at
 		FROM providers WHERE name = ? AND enabled = 1`, name,
-	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.NodeID, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrProviderNotFound
 	}
@@ -100,10 +116,10 @@ func (s *Store) GetProviderByName(ctx context.Context, name string) (Provider, e
 func (s *Store) GetGeminiProvider(ctx context.Context) (Provider, error) {
 	var p Provider
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, kind, base_url, api_key, region, enabled, created_at, updated_at
+		SELECT id, name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at
 		FROM providers WHERE kind = 'gemini' AND enabled = 1
 		ORDER BY id LIMIT 1`,
-	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.NodeID, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrProviderNotFound
 	}
@@ -121,10 +137,10 @@ func (s *Store) GetGeminiProvider(ctx context.Context) (Provider, error) {
 func (s *Store) GetSystemOneProvider(ctx context.Context) (Provider, error) {
 	var p Provider
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, kind, base_url, api_key, region, enabled, created_at, updated_at
+		SELECT id, name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at
 		FROM providers WHERE kind = 'systemone' AND enabled = 1
 		ORDER BY id LIMIT 1`,
-	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	).Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.NodeID, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Provider{}, ErrProviderNotFound
 	}
@@ -140,7 +156,7 @@ func (s *Store) GetSystemOneProvider(ctx context.Context) (Provider, error) {
 // ListProviders 含 disabled，供 CLI/UI 展示全量登记。
 func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT id, name, kind, base_url, api_key, region, enabled, created_at, updated_at
+		SELECT id, name, kind, base_url, api_key, region, node_id, enabled, created_at, updated_at
 		FROM providers ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("列 providers: %w", err)
@@ -149,7 +165,7 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 	var out []Provider
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.NodeID, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {

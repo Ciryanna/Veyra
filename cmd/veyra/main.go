@@ -41,6 +41,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	// 副机（worker）完全无库无盘运行：绝不初始化 SQLite，也不需要 VEYRA_CRYPTO_KEY。
+	if args[0] == "serve" && cfg.Role == config.RoleWorker {
+		return runWorkerServe(ctx, cfg, stderr)
+	}
+
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {
 		return err
@@ -56,6 +61,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "serve":
 		return runServe(ctx, cfg, st, stderr)
+	case "node":
+		return runNode(ctx, st, args[1:], stdout)
 	case "provider":
 		return runProvider(ctx, st, args[1:], stdout)
 	case "model":
@@ -83,7 +90,9 @@ func printUsage(w io.Writer) {
 
 用法:
   veyra serve
-  veyra provider add --name N [--kind K] --base-url U [--api-key K] [--region R]
+  veyra node add --id ID --name N [--desc D] [--internal-url U] [--public-url U] [--ingress]
+  veyra node list|rotate-token|remove
+  veyra provider add --name N [--kind K] --base-url U [--api-key K] [--node ID] [--region R]
   veyra provider list|enable|disable|remove
   veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
   veyra model list|enable|disable|remove
@@ -108,10 +117,79 @@ func newLogger(env string, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
+type namedHTTPServer struct {
+	surface string
+	srv     *http.Server
+}
+
+func newGatewayHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
+		// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
+	}
+}
+
+func serveHTTPServers(sigCtx context.Context, servers []namedHTTPServer, log *slog.Logger, cfg config.Config, dbInfo string, onShutdown func()) error {
+	errCh := make(chan error, len(servers))
+	for _, entry := range servers {
+		go func(s *http.Server, surf string) {
+			log.Info("Veyra 启动", "listen", s.Addr, "surface", surf, "role", cfg.Role, "node", cfg.NodeID, "db", dbInfo)
+			if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("%s (%s): %w", surf, s.Addr, err)
+				return
+			}
+			errCh <- nil
+		}(entry.srv, entry.surface)
+	}
+
+	select {
+	case err := <-errCh:
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, entry := range servers {
+			_ = entry.srv.Shutdown(shutCtx)
+		}
+		if onShutdown != nil {
+			onShutdown()
+		}
+		return err
+	case <-sigCtx.Done():
+		log.Info("收到退出信号，正在优雅停机...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var firstErr error
+		for _, entry := range servers {
+			if err := entry.srv.Shutdown(shutCtx); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("优雅停机失败 (%s): %w", entry.srv.Addr, err)
+			}
+		}
+		for range servers {
+			if err := <-errCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if onShutdown != nil {
+			onShutdown()
+		}
+		return firstErr
+	}
+}
+
 func runServe(ctx context.Context, cfg config.Config, st *store.Store, logOut io.Writer) error {
 	log := newLogger(cfg.Env, logOut)
+	if cfg.InternalURL != "" {
+		if err := st.SyncHubInternalURL(ctx, cfg.InternalURL); err != nil {
+			log.Warn("同步主机内网地址失败", "err", err)
+		}
+	}
 	srv := httpapi.New(httpapi.Options{
 		Store:       st,
+		NodeID:      cfg.NodeID,
 		Log:         log,
 		AdminToken:  cfg.AdminToken,
 		EgressURL:   cfg.EgressURL,
@@ -121,77 +199,68 @@ func runServe(ctx context.Context, cfg config.Config, st *store.Store, logOut io
 		RetryMax:    cfg.RetryMax,
 	})
 
-	newHTTPServer := func(addr string, h http.Handler) *http.Server {
-		return &http.Server{
-			Addr:              addr,
-			Handler:           h,
-			ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
-			// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
-			WriteTimeout: 0,
-			IdleTimeout:  120 * time.Second,
-		}
-	}
-
-	var servers []*http.Server
+	var servers []namedHTTPServer
 	if cfg.AdminListenAddr != "" {
-		// 双监听面物理隔离：公网口仅挂 LLM 代理 + 团队门户；内网/Tailscale 口独享超管控制台与 /admin/api/*。
+		// 双监听面物理隔离：公网口仅挂 LLM 代理 + 团队门户；内网/Tailscale 口独享超管控制台、/admin/api/* 与 /internal/*。
 		servers = append(servers,
-			newHTTPServer(cfg.ListenAddr, srv.PublicHandler()),
-			newHTTPServer(cfg.AdminListenAddr, srv.AdminHandler()),
+			namedHTTPServer{surface: "public-gateway+portal", srv: newGatewayHTTPServer(cfg.ListenAddr, srv.PublicHandler())},
+			namedHTTPServer{surface: "internal-admin+cluster", srv: newGatewayHTTPServer(cfg.AdminListenAddr, srv.AdminHandler())},
 		)
 	} else {
-		servers = append(servers, newHTTPServer(cfg.ListenAddr, srv.Handler()))
+		servers = append(servers, namedHTTPServer{surface: "combined", srv: newGatewayHTTPServer(cfg.ListenAddr, srv.Handler())})
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, len(servers))
-	for i, s := range servers {
-		surface := "combined"
-		if len(servers) == 2 {
-			if i == 0 {
-				surface = "public-gateway+portal"
-			} else {
-				surface = "internal-admin"
-			}
-		}
-		go func(httpSrv *http.Server, surf string) {
-			log.Info("Veyra 启动", "listen", httpSrv.Addr, "surface", surf, "role", cfg.Role, "db", cfg.DBPath)
-			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("%s (%s): %w", surf, httpSrv.Addr, err)
-				return
-			}
-			errCh <- nil
-		}(s, surface)
+	go srv.StartNodeProber(sigCtx, 15*time.Second)
+
+	return serveHTTPServers(sigCtx, servers, log, cfg, cfg.DBPath, nil)
+}
+
+func runWorkerServe(ctx context.Context, cfg config.Config, logOut io.Writer) error {
+	log := newLogger(cfg.Env, logOut)
+	wr := httpapi.NewWorkerRuntime(cfg.NodeID, cfg.HubURL, cfg.NodeToken, cfg.InternalURL, cfg.SyncInterval, log)
+	srv := httpapi.New(httpapi.Options{
+		Worker:      wr,
+		NodeID:      cfg.NodeID,
+		Log:         log,
+		CBThreshold: cfg.CBThreshold,
+		CBCooldown:  cfg.CBCooldown,
+		RetryMax:    cfg.RetryMax,
+	})
+
+	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := wr.SyncOnce(initCtx); err != nil {
+		log.Warn("启动时首次同步主机快照失败，将在后台继续重试", "hub", cfg.HubURL, "node", cfg.NodeID, "err", err)
+	}
+	initCancel()
+
+	var servers []namedHTTPServer
+	servers = append(servers, namedHTTPServer{
+		surface: "worker-internal",
+		srv:     newGatewayHTTPServer(cfg.InternalListenAddr, srv.WorkerInternalHandler()),
+	})
+	if cfg.ListenAddr != "" {
+		servers = append(servers, namedHTTPServer{
+			surface: "worker-public-ingress",
+			srv:     newGatewayHTTPServer(cfg.ListenAddr, srv.WorkerPublicHandler()),
+		})
 	}
 
-	select {
-	case err := <-errCh:
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, s := range servers {
-			_ = s.Shutdown(shutCtx)
-		}
-		return err
-	case <-sigCtx.Done():
-		log.Info("收到退出信号，正在优雅停机...")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		var firstErr error
-		for _, s := range servers {
-			if err := s.Shutdown(shutCtx); err != nil && firstErr == nil {
-				firstErr = fmt.Errorf("优雅停机失败 (%s): %w", s.Addr, err)
-			}
-		}
-		for range servers {
-			if err := <-errCh; err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		return firstErr
-	}
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		wr.Start(sigCtx)
+	}()
+
+	return serveHTTPServers(sigCtx, servers, log, cfg, "stateless-memory", func() {
+		stop()
+		<-syncDone
+	})
 }
 
 func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
@@ -205,12 +274,17 @@ func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.
 		kind := fs.String("kind", "openai-compat", "协议类型: openai-compat|anthropic|gemini|systemone")
 		baseURL := fs.String("base-url", "", "上游 Base URL")
 		apiKey := fs.String("api-key", "", "上游 API Key（也可通过 VEYRA_UPSTREAM_KEY 传入）")
-		region := fs.String("region", "domestic", "区域: domestic|overseas")
+		nodeID := fs.String("node", store.HubNodeID, "出站节点 ID（默认 node-1 主机）")
+		region := fs.String("region", "", "区域: domestic|overseas（留空时按节点自动判定）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		*name = strings.TrimSpace(*name)
 		*baseURL = provider.TrimBaseURL(*baseURL)
+		*nodeID = strings.ToLower(strings.TrimSpace(*nodeID))
+		if *nodeID == "" {
+			*nodeID = store.HubNodeID
+		}
 		if *apiKey == "" {
 			*apiKey = strings.TrimSpace(os.Getenv("VEYRA_UPSTREAM_KEY"))
 		}
@@ -222,16 +296,23 @@ func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.
 		default:
 			return fmt.Errorf("--kind 只接受 openai-compat|anthropic|gemini|systemone")
 		}
+		if *region == "" {
+			if *nodeID == store.HubNodeID {
+				*region = "domestic"
+			} else {
+				*region = "overseas"
+			}
+		}
 		if *region != "domestic" && *region != "overseas" {
 			return fmt.Errorf("--region 只接受 domestic|overseas")
 		}
 		p, err := st.UpsertProvider(ctx, store.Provider{
-			Name: *name, Kind: *kind, BaseURL: *baseURL, APIKey: *apiKey, Region: *region, Enabled: true,
+			Name: *name, Kind: *kind, BaseURL: *baseURL, APIKey: *apiKey, Region: *region, NodeID: *nodeID, Enabled: true,
 		})
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "已登记 provider %s (%s, %s)\n", p.Name, p.Kind, p.Region)
+		fmt.Fprintf(stdout, "已登记 provider %s (%s, 节点=%s, %s)\n", p.Name, p.Kind, p.NodeID, p.Region)
 		return nil
 
 	case "list":
@@ -240,9 +321,13 @@ func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tKIND\tREGION\tENABLED\tBASE_URL")
+		fmt.Fprintln(tw, "NAME\tKIND\tNODE\tREGION\tENABLED\tBASE_URL")
 		for _, p := range ps {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", p.Name, p.Kind, p.Region, p.Enabled, p.BaseURL)
+			nid := p.NodeID
+			if nid == "" {
+				nid = store.HubNodeID
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\n", p.Name, p.Kind, nid, p.Region, p.Enabled, p.BaseURL)
 		}
 		return tw.Flush()
 
@@ -898,4 +983,83 @@ func parseSinceMillis(s string) (int64, error) {
 		return 0, fmt.Errorf("无效时间窗口 %q", s)
 	}
 	return time.Now().Add(-d).UnixMilli(), nil
+}
+
+func runNode(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("node 需要子命令: add|list|rotate-token|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("node add", flag.ContinueOnError)
+		id := fs.String("id", "", "节点 ID（如 node-2、jp-edge）")
+		name := fs.String("name", "", "节点显示名称（如 二号机 · 日本）")
+		desc := fs.String("desc", "", "备注说明")
+		internalURL := fs.String("internal-url", "", "Tailscale 内网基址，如 http://100.64.0.2:9090")
+		publicURL := fs.String("public-url", "", "对外业务接入基址备注（可选）")
+		ingress := fs.Bool("ingress", false, "是否开启对外 API 接入")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		tok, n, err := st.CreateWorkerNode(ctx, store.CreateNodeInput{
+			ID:             *id,
+			Name:           *name,
+			Description:    *desc,
+			InternalURL:    *internalURL,
+			PublicURL:      *publicURL,
+			IngressEnabled: *ingress,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已创建副机节点 %s (%s)\n", n.ID, n.Name)
+		fmt.Fprintf(stdout, "节点令牌（仅显示一次，请妥善保存）: %s\n", tok)
+		fmt.Fprintf(stdout, "副机启动示例环境变量:\n")
+		fmt.Fprintf(stdout, "  VEYRA_ROLE=worker VEYRA_NODE_ID=%s VEYRA_HUB_URL=http://<hub-tailscale-ip>:8081 VEYRA_NODE_TOKEN=%s VEYRA_INTERNAL_LISTEN=:9090 VEYRA_INTERNAL_URL=%s veyra serve\n",
+			n.ID, tok, n.InternalURL)
+		return nil
+
+	case "list":
+		nodes, err := st.ListNodes(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tNAME\tROLE\tSTATUS\tRTT(ms)\tINGRESS\tENABLED\tPROVIDERS\tINTERNAL_URL")
+		for _, n := range nodes {
+			role := "worker"
+			if n.IsHub {
+				role = "hub"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%v\t%v\t%d\t%s\n",
+				n.ID, n.Name, role, n.Status, n.LastRTTMs, n.IngressEnabled, n.Enabled, n.ProviderCount, n.InternalURL)
+		}
+		return tw.Flush()
+
+	case "rotate-token":
+		id, err := parseTargetArg("node rotate-token", "id", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra node rotate-token <id> 或 --id <id>")
+		}
+		tok, n, err := st.RotateNodeToken(ctx, id)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已轮换节点 %s (%s) 令牌（旧令牌立即失效，请更新副机环境变量）:\n%s\n", n.ID, n.Name, tok)
+		return nil
+
+	case "remove":
+		id, err := parseTargetArg("node remove", "id", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra node remove <id> 或 --id <id>")
+		}
+		if err := st.DeleteNode(ctx, id); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已删除节点 %s\n", id)
+		return nil
+
+	default:
+		return fmt.Errorf("未知 node 子命令 %q", args[0])
+	}
 }
