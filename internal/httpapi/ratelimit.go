@@ -84,6 +84,23 @@ func (s *Server) vkeyGovernance(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
+		if vk.TeamID > 0 && vk.TeamBudgetNano > 0 {
+			since := store.BudgetPeriodStart(vk.TeamBudgetPeriod, now)
+			spent, err := s.st.TeamCostSince(r.Context(), vk.TeamID, since)
+			if err != nil {
+				s.log.Error("查询团队预算失败", "team", vk.TeamName, "app", vk.AppName, "err", err)
+				s.writeAPIError(w, http.StatusInternalServerError, "team_budget_check_failed", "团队预算校验失败")
+				return
+			}
+			if spent >= vk.TeamBudgetNano {
+				s.writeAPIError(w, http.StatusPaymentRequired, "team_budget_exceeded",
+					fmt.Sprintf("团队 %s 已达 %s 总预算上限（已用 $%.4f / 上限 $%.4f）",
+						vk.TeamName, vk.TeamBudgetPeriod,
+						store.NanoToUSD(spent), store.NanoToUSD(vk.TeamBudgetNano)))
+				return
+			}
+		}
+
 		next(w, r)
 	}
 }

@@ -2,13 +2,13 @@ import { useCallback, useEffect, useState } from 'react'
 import { ApiError, clearToken, getToken, setToken } from './api'
 import {
   IconChart,
-  IconKey,
   IconLayers,
   IconLock,
   IconLogOut,
   IconMoon,
   IconServer,
   IconSun,
+  IconUsers,
 } from './components/icons'
 import { Alert, Button, Card, CardContent, Field, Input, Toast } from './components/ui'
 import Dashboard from './pages/Dashboard'
@@ -17,13 +17,13 @@ import Providers from './pages/Providers'
 import VKeys from './pages/VKeys'
 import { cn } from './lib/utils'
 
-type Tab = 'dashboard' | 'providers' | 'models' | 'vkeys'
+type Tab = 'dashboard' | 'vkeys' | 'providers' | 'models'
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof IconChart }> = [
   { id: 'dashboard', label: '用量总览', icon: IconChart },
+  { id: 'vkeys', label: '团队与 Key', icon: IconUsers },
   { id: 'providers', label: 'Providers', icon: IconServer },
   { id: 'models', label: '模型登记', icon: IconLayers },
-  { id: 'vkeys', label: '虚拟 Key', icon: IconKey },
 ]
 
 function readStoredTheme(): boolean {
@@ -41,6 +41,7 @@ export default function App() {
   const [checking, setChecking] = useState(false)
   const [authErr, setAuthErr] = useState('')
   const [tab, setTab] = useState<Tab>('dashboard')
+  const [dashboardTeam, setDashboardTeam] = useState('')
   const [fatal, setFatal] = useState('')
   const [toast, setToast] = useState('')
 
@@ -110,6 +111,11 @@ export default function App() {
 
   const onNotify = useCallback((msg: string) => {
     setToast(msg)
+  }, [])
+
+  const onInspectTeamUsage = useCallback((teamName: string) => {
+    setDashboardTeam(teamName)
+    setTab('dashboard')
   }, [])
 
   function logout() {
@@ -272,10 +278,23 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'dashboard' && <Dashboard onError={onApiError} onNotify={onNotify} />}
+        {tab === 'dashboard' && (
+          <Dashboard
+            teamFilter={dashboardTeam}
+            onTeamFilterChange={setDashboardTeam}
+            onError={onApiError}
+            onNotify={onNotify}
+          />
+        )}
+        {tab === 'vkeys' && (
+          <VKeys
+            onError={onApiError}
+            onNotify={onNotify}
+            onInspectTeamUsage={onInspectTeamUsage}
+          />
+        )}
         {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
         {tab === 'models' && <Models onError={onApiError} onNotify={onNotify} />}
-        {tab === 'vkeys' && <VKeys onError={onApiError} onNotify={onNotify} />}
       </main>
 
       <Toast message={toast} onClose={() => setToast('')} />

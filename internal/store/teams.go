@@ -1,0 +1,265 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	// UngroupedTeamFilter 用于查询参数筛选“未分组”（team_id IS NULL）的 Key 与用量。
+	UngroupedTeamFilter = "__ungrouped__"
+	// UngroupedTeamLabel 是无团队 Key 在按团队聚合时的展示名。
+	UngroupedTeamLabel = "未分组"
+)
+
+var ErrTeamNotFound = errors.New("团队不存在")
+
+// Team 表示一个业务团队或应用组，旗下可签发多把不同用途（如 prod/test/dev）的虚拟 Key，
+// 并支持可选的团队级共享周期预算。
+type Team struct {
+	ID             int64
+	Name           string
+	Description    string
+	BudgetNano     int64  // 团队共享周期预算上限（nanoUSD）；0 = 不限
+	BudgetPeriod   string // "total" | "daily" | "monthly"
+	KeyCount       int64  // 旗下虚拟 Key 总数（ListTeams 填充）
+	ActiveKeyCount int64  // 旗下启用中的虚拟 Key 数量
+	SpentNano      int64  // 当前预算周期累计已用（nanoUSD）
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+func validateTeamName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("团队名不能为空")
+	}
+	if strings.Contains(name, "/") {
+		return "", fmt.Errorf("团队名不能包含斜杠 '/'")
+	}
+	if name == UngroupedTeamFilter || name == UngroupedTeamLabel {
+		return "", fmt.Errorf("团队名 %q 为系统保留名", name)
+	}
+	return name, nil
+}
+
+// UpsertTeam 创建或更新团队（按 name 幂等更新备注与团队级共享预算）。
+func (s *Store) UpsertTeam(ctx context.Context, t Team) (Team, error) {
+	name, err := validateTeamName(t.Name)
+	if err != nil {
+		return Team{}, err
+	}
+	if t.BudgetNano < 0 {
+		return Team{}, fmt.Errorf("团队预算上限不能为负数")
+	}
+	period, err := NormalizeBudgetPeriod(t.BudgetPeriod)
+	if err != nil {
+		return Team{}, err
+	}
+	now := time.Now().UnixMilli()
+	t.Name = name
+	t.Description = strings.TrimSpace(t.Description)
+	t.BudgetPeriod = period
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+
+	err = s.q.QueryRowContext(ctx, `
+		INSERT INTO teams (name, description, budget_nano, budget_period, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			description = excluded.description,
+			budget_nano = excluded.budget_nano,
+			budget_period = excluded.budget_period,
+			updated_at = excluded.updated_at
+		RETURNING id, created_at, updated_at`,
+		t.Name, t.Description, t.BudgetNano, t.BudgetPeriod, t.CreatedAt, t.UpdatedAt,
+	).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return Team{}, fmt.Errorf("upsert team %s: %w", t.Name, err)
+	}
+	return t, nil
+}
+
+// RenameTeam 重命名团队，并同步更新旗下虚拟 Key 的规范 app_name（newName/label）。
+func (s *Store) RenameTeam(ctx context.Context, oldName, newName string) (Team, error) {
+	oldName = strings.TrimSpace(oldName)
+	validNew, err := validateTeamName(newName)
+	if err != nil {
+		return Team{}, err
+	}
+	var out Team
+	err = s.WithinTx(ctx, func(tx *Store) error {
+		t, gerr := tx.GetTeamByName(ctx, oldName)
+		if gerr != nil {
+			return gerr
+		}
+		if t.Name == validNew {
+			out = t
+			return nil
+		}
+		now := time.Now().UnixMilli()
+		if _, uerr := tx.q.ExecContext(ctx,
+			`UPDATE teams SET name = ?, updated_at = ? WHERE id = ?`,
+			validNew, now, t.ID); uerr != nil {
+			return fmt.Errorf("重命名团队 %s -> %s: %w", oldName, validNew, uerr)
+		}
+		type kv struct {
+			id      int64
+			appName string
+			label   string
+		}
+		rows, qerr := tx.q.QueryContext(ctx,
+			`SELECT id, app_name, label FROM vkeys WHERE team_id = ?`, t.ID)
+		if qerr != nil {
+			return fmt.Errorf("查团队下 vkeys: %w", qerr)
+		}
+		var items []kv
+		for rows.Next() {
+			var it kv
+			if serr := rows.Scan(&it.id, &it.appName, &it.label); serr != nil {
+				rows.Close()
+				return serr
+			}
+			items = append(items, it)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return rerr
+		}
+		rows.Close()
+
+		for _, it := range items {
+			lbl := strings.TrimSpace(it.label)
+			if lbl == "" {
+				lbl = strings.TrimPrefix(it.appName, oldName+"/")
+			}
+			newApp := validNew + "/" + lbl
+			if _, eerr := tx.q.ExecContext(ctx,
+				`UPDATE vkeys SET app_name = ?, label = ? WHERE id = ?`,
+				newApp, lbl, it.id); eerr != nil {
+				return fmt.Errorf("同步 vkey %s 团队前缀: %w", it.appName, eerr)
+			}
+		}
+		t.Name = validNew
+		t.UpdatedAt = now
+		out = t
+		return nil
+	})
+	return out, err
+}
+
+// GetTeamByName 按名称查询团队。
+func (s *Store) GetTeamByName(ctx context.Context, name string) (Team, error) {
+	var t Team
+	err := s.q.QueryRowContext(ctx, `
+		SELECT id, name, description, budget_nano, budget_period, created_at, updated_at
+		FROM teams WHERE name = ?`, strings.TrimSpace(name),
+	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Team{}, ErrTeamNotFound
+	}
+	if err != nil {
+		return Team{}, fmt.Errorf("查 team %s: %w", name, err)
+	}
+	return t, nil
+}
+
+// ListTeams 列出所有团队，附带旗下 Key 计数与当前预算周期已用成本。
+func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
+	rows, err := s.q.QueryContext(ctx, `
+		SELECT t.id, t.name, t.description, t.budget_nano, t.budget_period,
+			t.created_at, t.updated_at,
+			COUNT(v.id) AS key_count,
+			COALESCE(SUM(CASE WHEN v.enabled = 1 THEN 1 ELSE 0 END), 0) AS active_key_count
+		FROM teams t
+		LEFT JOIN vkeys v ON v.team_id = t.id
+		GROUP BY t.id
+		ORDER BY t.name`)
+	if err != nil {
+		return nil, fmt.Errorf("列 teams: %w", err)
+	}
+	var out []Team
+	for rows.Next() {
+		var t Team
+		if err := rows.Scan(
+			&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod,
+			&t.CreatedAt, &t.UpdatedAt, &t.KeyCount, &t.ActiveKeyCount,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// 在 rows 关闭后再查询每团队当前周期成本（MaxOpenConns=1 下避免连接嵌套占用）。
+	now := time.Now()
+	for i := range out {
+		since := BudgetPeriodStart(out[i].BudgetPeriod, now)
+		spent, err := s.TeamCostSince(ctx, out[i].ID, since)
+		if err != nil {
+			return nil, err
+		}
+		out[i].SpentNano = spent
+	}
+	return out, nil
+}
+
+// DeleteTeam 删除团队。不会吊销其下虚拟 Key，原有 Key 转为“未分组”（team_id = NULL）。
+func (s *Store) DeleteTeam(ctx context.Context, name string) error {
+	return s.WithinTx(ctx, func(tx *Store) error {
+		t, err := tx.GetTeamByName(ctx, name)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.q.ExecContext(ctx,
+			`UPDATE vkeys SET team_id = NULL, label = '' WHERE team_id = ?`, t.ID); err != nil {
+			return fmt.Errorf("解绑 team %s 下 vkeys: %w", name, err)
+		}
+		res, err := tx.q.ExecContext(ctx, `DELETE FROM teams WHERE id = ?`, t.ID)
+		if err != nil {
+			return fmt.Errorf("删 team %s: %w", name, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrTeamNotFound
+		}
+		return nil
+	})
+}
+
+// TeamCostSince 查询指定团队下全部虚拟 Key 自 since（Unix 毫秒，0=全量）以来的累计成本（nanoUSD）。
+func (s *Store) TeamCostSince(ctx context.Context, teamID, since int64) (int64, error) {
+	var total int64
+	var err error
+	if since > 0 {
+		err = s.q.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(e.cost_nano), 0)
+			FROM usage_events e
+			JOIN vkeys v ON v.id = e.vkey_id
+			WHERE v.team_id = ? AND e.created_at >= ?`,
+			teamID, since,
+		).Scan(&total)
+	} else {
+		err = s.q.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(e.cost_nano), 0)
+			FROM usage_events e
+			JOIN vkeys v ON v.id = e.vkey_id
+			WHERE v.team_id = ?`,
+			teamID,
+		).Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("查 team 累计成本: %w", err)
+	}
+	return total, nil
+}

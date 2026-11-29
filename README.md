@@ -59,10 +59,12 @@ veyra provider add --name N --kind K --base-url U --api-key K [--region R]
 veyra provider list|enable|disable|remove
 veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
 veyra model list|remove
-veyra vkey add --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
+veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly]
+veyra team list|remove
+veyra vkey add --app A [--team T] [--purpose P] [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
 veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
-veyra vkey list|enable|disable|remove
-veyra usage [--by vkey|provider] [--since 24h|7d|30d] [--export FILE|-]
+veyra vkey list [--team T] | enable|disable|remove
+veyra usage [--by team|vkey|provider] [--team T] [--since 24h|7d|30d] [--export FILE|-]
 veyra crypto migrate
 ```
 

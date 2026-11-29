@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, downloadUsageCSV, type Stats, type UsageRow } from '../api'
+import {
+  api,
+  downloadUsageCSV,
+  UNGROUPED_TEAM,
+  type Stats,
+  type TeamRow,
+  type UsageRow,
+} from '../api'
 import { IconDownload, IconRefresh } from '../components/icons'
 import {
   Badge,
@@ -11,6 +18,7 @@ import {
   CardTitle,
   EmptyState,
   Segmented,
+  Select,
 } from '../components/ui'
 import { cn, fmtMs, fmtNum, fmtTokens, fmtUSD } from '../lib/utils'
 
@@ -34,41 +42,63 @@ const CHART_COLORS = [
   'var(--e-chart-8)',
 ]
 
+type UsageDim = 'team' | 'vkey' | 'provider'
 type Metric = 'requests' | 'cost_usd' | 'total_tokens'
 
 export default function Dashboard({
+  teamFilter,
+  onTeamFilterChange,
   onError,
   onNotify,
 }: {
+  teamFilter: string
+  onTeamFilterChange: (team: string) => void
   onError: (e: unknown) => void
   onNotify: (msg: string) => void
 }) {
   const [win, setWin] = useState('24h')
-  const [by, setBy] = useState<'vkey' | 'provider'>('vkey')
+  const [by, setBy] = useState<UsageDim>(() => (teamFilter ? 'vkey' : 'team'))
   const [metric, setMetric] = useState<Metric>('requests')
+  const [teams, setTeams] = useState<TeamRow[]>([])
   const [stats, setStats] = useState<Stats | null>(null)
   const [rows, setRows] = useState<UsageRow[]>([])
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
 
+  // 切换到单团队视角时默认下钻到「按应用 Key」，切回全部团队时切回「按团队」。
+  useEffect(() => {
+    if (teamFilter && by === 'team') {
+      setBy('vkey')
+    }
+  }, [teamFilter, by])
+
   const load = useCallback(async () => {
     setLoading(true)
-    const q = win ? `?since=${win}` : ''
+    const statsQs = new URLSearchParams()
+    if (win) statsQs.set('since', win)
+    if (teamFilter) statsQs.set('team', teamFilter)
+
+    const usageQs = new URLSearchParams({ by })
+    if (win) usageQs.set('since', win)
+    if (teamFilter) usageQs.set('team', teamFilter)
+
     try {
-      const [s, u] = await Promise.all([
-        api<Stats>('GET', `/admin/api/stats${q}`),
-        api<UsageRow[]>('GET', `/admin/api/usage?by=${by}${win ? `&since=${win}` : ''}`),
+      const [s, u, ts] = await Promise.all([
+        api<Stats>('GET', `/admin/api/stats${statsQs.toString() ? `?${statsQs}` : ''}`),
+        api<UsageRow[]>('GET', `/admin/api/usage?${usageQs}`),
+        api<TeamRow[]>('GET', '/admin/api/teams'),
       ])
       setStats(s)
       setRows(u)
+      setTeams(ts)
       setUpdatedAt(new Date())
     } catch (e) {
       onError(e)
     } finally {
       setLoading(false)
     }
-  }, [win, by, onError])
+  }, [win, by, teamFilter, onError])
 
   useEffect(() => {
     load()
@@ -79,7 +109,7 @@ export default function Dashboard({
   async function handleExport() {
     setExporting(true)
     try {
-      await downloadUsageCSV(win)
+      await downloadUsageCSV(win, teamFilter || undefined)
       onNotify('用量审计明细 CSV 已开始下载')
     } catch (e) {
       onError(e)
@@ -88,8 +118,25 @@ export default function Dashboard({
     }
   }
 
+  function handleSelectTeam(next: string) {
+    onTeamFilterChange(next)
+    setBy(next ? 'vkey' : 'team')
+  }
+
+  function handleRowDrilldown(label: string) {
+    if (by !== 'team') return
+    handleSelectTeam(label === '未分组' ? UNGROUPED_TEAM : label)
+  }
+
   const errorRate =
     stats && stats.requests > 0 ? ((stats.errors / stats.requests) * 100).toFixed(1) + '%' : '—'
+
+  const activeTeamLabel =
+    teamFilter === ''
+      ? '全部团队'
+      : teamFilter === UNGROUPED_TEAM
+        ? '未分组'
+        : teamFilter
 
   const distribution = useMemo(() => {
     const sorted = [...rows]
@@ -98,7 +145,12 @@ export default function Dashboard({
       .sort((a, b) => b.val - a.val)
 
     const total = sorted.reduce((acc, x) => acc + x.val, 0)
-    if (total <= 0) return { total: 0, items: [] as Array<{ label: string; val: number; pct: number; color: string }> }
+    if (total <= 0) {
+      return {
+        total: 0,
+        items: [] as Array<{ label: string; val: number; pct: number; color: string }>,
+      }
+    }
 
     const capped =
       sorted.length > 8
@@ -128,21 +180,48 @@ export default function Dashboard({
     return fmtNum(v)
   }
 
+  const dimTitle =
+    by === 'team' ? '团队' : by === 'vkey' ? '应用 Key' : '上游'
+
   return (
     <div className="flex flex-col gap-6">
       {/* 页头：每区仅一个实心紫按钮（导出 CSV） */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-semibold leading-tight text-[var(--e-text)]">
-            用量总览
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-[22px] font-semibold leading-tight text-[var(--e-text)]">
+              用量总览
+            </h1>
+            {teamFilter && (
+              <Badge tone="accent">
+                {activeTeamLabel}
+              </Badge>
+            )}
+          </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
             成本在记账时按当期单价锁定，每 15 秒自动刷新
-            {updatedAt ? ` · 上次刷新 ${updatedAt.toLocaleTimeString('zh-CN', { hour12: false })}` : ''}
+            {updatedAt
+              ? ` · 上次刷新 ${updatedAt.toLocaleTimeString('zh-CN', { hour12: false })}`
+              : ''}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="w-40 shrink-0">
+            <Select
+              aria-label="按团队筛选"
+              value={teamFilter}
+              onChange={(e) => handleSelectTeam(e.target.value)}
+            >
+              <option value="">全部团队</option>
+              {teams.map((t) => (
+                <option key={t.name} value={t.name}>
+                  团队：{t.name}
+                </option>
+              ))}
+              <option value={UNGROUPED_TEAM}>未分组</option>
+            </Select>
+          </div>
           <Segmented value={win} options={WINDOWS} onChange={setWin} />
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
             <IconRefresh size={15} />
@@ -155,7 +234,7 @@ export default function Dashboard({
         </div>
       </div>
 
-      {/* 核心指标卡片：1px 边线平面卡，等高对齐 */}
+      {/* 核心指标卡片 */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatCard title="请求数" value={stats ? fmtNum(stats.requests) : '—'} />
         <StatCard
@@ -167,7 +246,7 @@ export default function Dashboard({
         <StatCard title="输入 tokens" value={stats ? fmtTokens(stats.input_tokens) : '—'} />
         <StatCard title="输出 tokens" value={stats ? fmtTokens(stats.output_tokens) : '—'} />
         <StatCard
-          title="活跃应用"
+          title="活跃 Key"
           value={stats ? fmtNum(stats.active_apps) : '—'}
           hint="窗口内有调用"
         />
@@ -184,9 +263,9 @@ export default function Dashboard({
         <Card>
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
             <div>
-              <CardTitle>{by === 'vkey' ? '应用占比分布' : '上游占比分布'}</CardTitle>
+              <CardTitle>{dimTitle}占比分布</CardTitle>
               <CardDesc>
-                合计 {fmtMetric(distribution.total)}（按当前时间窗口汇总）
+                {activeTeamLabel} · 合计 {fmtMetric(distribution.total)}
               </CardDesc>
             </div>
             <Segmented<Metric>
@@ -231,12 +310,20 @@ export default function Dashboard({
       {/* 汇总明细表 */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-[18px] font-semibold text-[var(--e-text)]">用量汇总</h2>
-          <Segmented<'vkey' | 'provider'>
+          <div className="flex items-center gap-2">
+            <h2 className="text-[18px] font-semibold text-[var(--e-text)]">用量汇总</h2>
+            {by === 'team' && rows.length > 0 && (
+              <span className="text-[12px] text-[var(--e-muted)]">
+                点击团队名称可下钻查看旗下 Key 明细
+              </span>
+            )}
+          </div>
+          <Segmented<UsageDim>
             value={by}
             onChange={setBy}
             options={[
-              { value: 'vkey', label: '按应用' },
+              { value: 'team', label: '按团队' },
+              { value: 'vkey', label: '按应用 Key' },
               { value: 'provider', label: '按上游' },
             ]}
           />
@@ -244,15 +331,22 @@ export default function Dashboard({
 
         {rows.length === 0 ? (
           <EmptyState
-            title="当前时间窗口内暂无调用记录"
-            description="切换更长的时间范围，或在客户端通过虚拟 Key 发起一次推理请求后即可在此查看汇总与成本。"
+            title="当前筛选范围内暂无调用记录"
+            description="切换更长的时间范围或“全部团队”，或在客户端通过虚拟 Key 发起一次推理请求后即可在此查看汇总与成本。"
+            action={
+              teamFilter ? (
+                <Button variant="outline" size="sm" onClick={() => handleSelectTeam('')}>
+                  查看全部团队
+                </Button>
+              ) : undefined
+            }
           />
         ) : (
           <div className="e-table-wrap">
             <table className="e-table">
               <thead>
                 <tr>
-                  <th>{by === 'vkey' ? '应用' : '上游'}</th>
+                  <th>{dimTitle}</th>
                   <th className="num">请求数</th>
                   <th className="num">输入 tok</th>
                   <th className="num">输出 tok</th>
@@ -264,7 +358,19 @@ export default function Dashboard({
               <tbody>
                 {rows.map((r) => (
                   <tr key={r.label}>
-                    <td className="font-medium text-[var(--e-text)]">{r.label}</td>
+                    <td className="font-medium text-[var(--e-text)]">
+                      {by === 'team' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRowDrilldown(r.label)}
+                          className="font-semibold text-[var(--e-primary)] hover:underline"
+                        >
+                          {r.label}
+                        </button>
+                      ) : (
+                        r.label
+                      )}
+                    </td>
                     <td className="num font-mono text-[13px]">{fmtNum(r.requests)}</td>
                     <td className="num font-mono text-[13px] text-[var(--e-muted)]">
                       {fmtTokens(r.input_tokens)}

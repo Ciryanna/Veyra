@@ -2,6 +2,8 @@
 // 令牌本身只经 Header 传输，绝不进 URL）。
 const TOKEN_KEY = 'veyra_admin_token'
 
+export const UNGROUPED_TEAM = '__ungrouped__'
+
 export class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -62,9 +64,10 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
 }
 
 // 导出 CSV：经 Authorization Header 拉取并触发本地下载，令牌绝不暴露在 URL。
-export async function downloadUsageCSV(since: string): Promise<void> {
+export async function downloadUsageCSV(since: string, team?: string): Promise<void> {
   const qs = new URLSearchParams({ format: 'csv' })
   if (since) qs.set('since', since)
+  if (team) qs.set('team', team)
   const res = await fetch(`/admin/api/usage/export?${qs.toString()}`, {
     headers: { Authorization: `Bearer ${getToken()}` },
   })
@@ -76,7 +79,8 @@ export async function downloadUsageCSV(since: string): Promise<void> {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = since ? `veyra-usage-${since}.csv` : 'veyra-usage-all.csv'
+  const teamPart = team ? `-${team === UNGROUPED_TEAM ? 'ungrouped' : team}` : ''
+  a.download = `veyra-usage${teamPart}${since ? `-${since}` : ''}.csv`
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -123,8 +127,32 @@ export interface ModelInput {
 
 export type BudgetPeriod = 'monthly' | 'daily' | 'total'
 
+export interface TeamRow {
+  id: number
+  name: string
+  description: string
+  budget_usd: number
+  budget_period: BudgetPeriod
+  key_count: number
+  active_key_count: number
+  spent_usd: number
+  created_at: number
+  updated_at: number
+}
+
+export interface TeamInput {
+  name: string
+  new_name?: string
+  description: string
+  budget_usd: number
+  budget_period: BudgetPeriod
+}
+
 export interface VKeyRow {
   app_name: string
+  team_name: string
+  label: string
+  purpose: string
   key_prefix: string
   enabled: boolean
   budget_usd: number
@@ -135,7 +163,9 @@ export interface VKeyRow {
 }
 
 export interface VKeyCreateInput {
-  app_name: string
+  team_name?: string
+  label: string
+  purpose?: string
   budget_usd?: number
   budget_period?: BudgetPeriod
   rpm_limit?: number
@@ -148,8 +178,18 @@ export interface VKeyLimitsInput {
   rpm_limit: number
 }
 
+export interface VKeyMetaInput {
+  app_name: string
+  team_name: string
+  label: string
+  purpose: string
+}
+
 export interface VKeyCreated {
   app_name: string
+  team_name: string
+  label: string
+  purpose: string
   key: string
   key_prefix: string
   budget_usd: number

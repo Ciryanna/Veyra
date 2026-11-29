@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -74,43 +75,84 @@ type UsageRow struct {
 
 // UsageByVKey 按应用聚合，since/until 为 Unix 毫秒（0 = 不限）。
 func (s *Store) UsageByVKey(ctx context.Context, since, until int64) ([]UsageRow, error) {
+	return s.UsageByVKeyFiltered(ctx, since, until, "")
+}
+
+// UsageByVKeyFiltered 按应用 Key 聚合，支持按团队下钻筛选。
+func (s *Store) UsageByVKeyFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
 	return usageAggregate(ctx, s.q, `
 		SELECT v.app_name AS label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
-		FROM usage_events e JOIN vkeys v ON v.id = e.vkey_id`, since, until,
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = v.team_id`, since, until, teamFilter,
 		"GROUP BY v.app_name ORDER BY requests DESC")
 }
 
-// UsageByProvider 按上游聚合，since/until 为 Unix 毫秒（0 = 不限）。
-func (s *Store) UsageByProvider(ctx context.Context, since, until int64) ([]UsageRow, error) {
+// UsageByTeam 按团队聚合（无团队归属的 Key 归入“未分组”）。
+func (s *Store) UsageByTeam(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
 	return usageAggregate(ctx, s.q, `
-		SELECT COALESCE(p.name, '(未路由)') AS label, COUNT(*) AS requests,
+		SELECT COALESCE(t.name, '`+UngroupedTeamLabel+`') AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
-		FROM usage_events e LEFT JOIN providers p ON p.id = e.provider_id`, since, until,
-		"GROUP BY label ORDER BY requests DESC")
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = v.team_id`, since, until, teamFilter,
+		"GROUP BY COALESCE(t.name, '"+UngroupedTeamLabel+"') ORDER BY requests DESC")
 }
 
-func usageAggregate(ctx context.Context, q querier, selectHead string, since, until int64, tail string) ([]UsageRow, error) {
-	where, args := "", []any{}
+// UsageByProvider 按上游聚合，since/until 为 Unix 毫秒（0 = 不限）。
+func (s *Store) UsageByProvider(ctx context.Context, since, until int64) ([]UsageRow, error) {
+	return s.UsageByProviderFiltered(ctx, since, until, "")
+}
+
+// UsageByProviderFiltered 按上游聚合，支持按团队下钻筛选。
+func (s *Store) UsageByProviderFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
+	return usageAggregate(ctx, s.q, `
+		SELECT COALESCE(p.name, '(未路由)') AS agg_label, COUNT(*) AS requests,
+			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
+			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
+			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
+			COALESCE(SUM(e.cost_nano), 0)
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = v.team_id
+		LEFT JOIN providers p ON p.id = e.provider_id`, since, until, teamFilter,
+		"GROUP BY COALESCE(p.name, '(未路由)') ORDER BY requests DESC")
+}
+
+func appendUsageFilters(since, until int64, teamFilter string) (string, []any) {
+	var conds []string
+	var args []any
 	if since > 0 {
-		where += " WHERE e.created_at >= ?"
+		conds = append(conds, "e.created_at >= ?")
 		args = append(args, since)
 	}
 	if until > 0 {
-		if where == "" {
-			where += " WHERE"
-		} else {
-			where += " AND"
-		}
-		where += " e.created_at < ?"
+		conds = append(conds, "e.created_at < ?")
 		args = append(args, until)
 	}
+	switch strings.TrimSpace(teamFilter) {
+	case "":
+	case UngroupedTeamFilter:
+		conds = append(conds, "v.team_id IS NULL")
+	default:
+		conds = append(conds, "t.name = ?")
+		args = append(args, strings.TrimSpace(teamFilter))
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func usageAggregate(ctx context.Context, q querier, selectHead string, since, until int64, teamFilter, tail string) ([]UsageRow, error) {
+	where, args := appendUsageFilters(since, until, teamFilter)
 	rows, err := q.QueryContext(ctx, selectHead+where+" "+tail, args...)
 	if err != nil {
 		return nil, fmt.Errorf("聚合 usage: %w", err)
@@ -169,26 +211,19 @@ type UsageDetail struct {
 // ListUsageEvents 查询时间窗口内的用量明细（since/until 为 Unix 毫秒，0 = 不限），
 // JOIN vkeys 与 providers，按 created_at DESC 返回。
 func (s *Store) ListUsageEvents(ctx context.Context, since, until int64) ([]UsageDetail, error) {
-	where, args := "", []any{}
-	if since > 0 {
-		where += " WHERE e.created_at >= ?"
-		args = append(args, since)
-	}
-	if until > 0 {
-		if where == "" {
-			where += " WHERE"
-		} else {
-			where += " AND"
-		}
-		where += " e.created_at < ?"
-		args = append(args, until)
-	}
+	return s.ListUsageEventsFiltered(ctx, since, until, "")
+}
+
+// ListUsageEventsFiltered 支持按团队筛选用量明细（空 = 全部，UngroupedTeamFilter = 未分组）。
+func (s *Store) ListUsageEventsFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageDetail, error) {
+	where, args := appendUsageFilters(since, until, teamFilter)
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT e.id, e.created_at, v.app_name, COALESCE(p.name, ''),
 			e.model, e.endpoint, e.input_tokens, e.output_tokens,
 			e.status_code, e.duration_ms, e.cost_nano, COALESCE(e.error_msg, '')
 		FROM usage_events e
 		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = v.team_id
 		LEFT JOIN providers p ON p.id = e.provider_id`+where+`
 		ORDER BY e.created_at DESC, e.id DESC`, args...)
 	if err != nil {
