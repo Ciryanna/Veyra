@@ -11,7 +11,7 @@ import {
   IconTag,
   IconUsers,
 } from './components/icons'
-import { Alert, Button, Card, CardContent, Field, Input, Toast } from './components/ui'
+import { Alert, Button, Card, Field, Input, Toast } from './components/ui'
 import { VeyraLogo } from './components/VeyraLogo'
 import Dashboard from './pages/Dashboard'
 import Dimensions from './pages/Dimensions'
@@ -142,7 +142,7 @@ export default function App() {
         <div className="flex flex-1 items-center justify-center px-4 pb-16">
           <Card className="w-full max-w-sm overflow-hidden">
             <div className="h-1 bg-[var(--e-brand-deep)]" />
-            <CardContent className="flex flex-col gap-5 p-6">
+            <div className="flex flex-col gap-5 p-6">
               <div className="flex items-center gap-3">
                 <VeyraLogo size={40} />
                 <div>
@@ -174,7 +174,7 @@ export default function App() {
                 <IconLock size={15} />
                 <span>{checking ? '校验中…' : '进入控制台'}</span>
               </Button>
-            </CardContent>
+            </div>
           </Card>
         </div>
       </div>
