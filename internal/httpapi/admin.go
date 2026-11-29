@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ciryanna/Veyra/internal/provider"
 	"github.com/Ciryanna/Veyra/internal/store"
 )
 
@@ -76,6 +77,12 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /admin/api/dimensions", wrap(s.adminDeleteDimension))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
 	mux.HandleFunc("GET /admin/api/usage/export", wrap(s.adminUsageExport))
+	mux.HandleFunc("GET /admin/api/nodes", wrap(s.adminListNodes))
+	mux.HandleFunc("POST /admin/api/nodes", wrap(s.adminCreateNode))
+	mux.HandleFunc("PUT /admin/api/nodes", wrap(s.adminUpdateNode))
+	mux.HandleFunc("POST /admin/api/nodes/rotate-token", wrap(s.adminRotateNodeToken))
+	mux.HandleFunc("POST /admin/api/nodes/probe", wrap(s.adminProbeNodes))
+	mux.HandleFunc("DELETE /admin/api/nodes", wrap(s.adminDeleteNode))
 }
 
 // ---- stats ----
@@ -111,12 +118,23 @@ func (s *Server) adminListProviders(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 500, "list_providers", err.Error())
 		return
 	}
+	nodeNames := map[string]string{store.HubNodeID: "一号机（主机）"}
+	if ns, nerr := s.st.ListNodes(r.Context()); nerr == nil {
+		for _, n := range ns {
+			nodeNames[n.ID] = n.Name
+		}
+	}
 	out := make([]map[string]any, len(ps))
 	for i, p := range ps {
+		nid := p.NodeID
+		if nid == "" {
+			nid = store.HubNodeID
+		}
 		out[i] = map[string]any{
 			"name": p.Name, "kind": p.Kind, "base_url": p.BaseURL,
-			"api_key_masked": maskKey(p.APIKey), "region": p.Region, "enabled": p.Enabled,
-			"created_at": p.CreatedAt, "updated_at": p.UpdatedAt,
+			"api_key_masked": maskKey(p.APIKey), "region": p.Region,
+			"node_id": nid, "node_name": nodeNames[nid],
+			"enabled": p.Enabled, "created_at": p.CreatedAt, "updated_at": p.UpdatedAt,
 		}
 	}
 	writeJSON(w, 200, out)
@@ -129,12 +147,14 @@ func (s *Server) adminPutProvider(w http.ResponseWriter, r *http.Request) {
 		BaseURL string `json:"base_url"`
 		APIKey  string `json:"api_key"`
 		Region  string `json:"region"`
+		NodeID  string `json:"node_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		s.writeAPIError(w, 400, "invalid_json", err.Error())
 		return
 	}
 	req.Name, req.BaseURL = strings.TrimSpace(req.Name), strings.TrimSpace(req.BaseURL)
+	req.NodeID = strings.ToLower(strings.TrimSpace(req.NodeID))
 	if req.Name == "" || req.BaseURL == "" {
 		s.writeAPIError(w, 400, "missing_fields", "name 与 base_url 必填")
 		return
@@ -142,8 +162,15 @@ func (s *Server) adminPutProvider(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "" {
 		req.Kind = "openai-compat"
 	}
+	if req.NodeID == "" {
+		req.NodeID = store.HubNodeID
+	}
 	if req.Region == "" {
-		req.Region = "domestic"
+		if req.NodeID == store.HubNodeID {
+			req.Region = "domestic"
+		} else {
+			req.Region = "overseas"
+		}
 	}
 	switch req.Kind {
 	case "openai-compat", "systemone", "anthropic", "gemini":
@@ -164,13 +191,17 @@ func (s *Server) adminPutProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.st.UpsertProvider(r.Context(), store.Provider{
 		Name: req.Name, Kind: req.Kind, BaseURL: req.BaseURL,
-		APIKey: req.APIKey, Region: req.Region, Enabled: true,
+		APIKey: req.APIKey, Region: req.Region, NodeID: req.NodeID, Enabled: true,
 	})
 	if err != nil {
-		s.writeAPIError(w, 500, "upsert_provider", err.Error())
+		code := 500
+		if errors.Is(err, store.ErrNodeNotFound) {
+			code = 400
+		}
+		s.writeAPIError(w, code, "upsert_provider", err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"name": p.Name, "updated_at": p.UpdatedAt})
+	writeJSON(w, 200, map[string]any{"name": p.Name, "node_id": p.NodeID, "updated_at": p.UpdatedAt})
 }
 
 func (s *Server) adminPatchProvider(w http.ResponseWriter, r *http.Request) {
@@ -1079,6 +1110,214 @@ func (s *Server) adminUsageExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="veyra-usage.csv"`)
 	w.WriteHeader(http.StatusOK)
 	w.Write(buf.Bytes())
+}
+
+// ---- cluster nodes ----
+
+type adminNodeView struct {
+	store.ClusterNode
+	CircuitState string `json:"circuit_state"`
+}
+
+func (s *Server) toAdminNodeView(n store.ClusterNode) adminNodeView {
+	cbState := provider.CircuitClosed
+	if !n.IsHub && s.cb != nil {
+		cbState = s.cb.State(nodeBreakerKey(n.ID))
+	}
+	return adminNodeView{
+		ClusterNode:  n,
+		CircuitState: cbState.String(),
+	}
+}
+
+func (s *Server) toAdminNodeViews(nodes []store.ClusterNode) []adminNodeView {
+	out := make([]adminNodeView, len(nodes))
+	for i, n := range nodes {
+		out[i] = s.toAdminNodeView(n)
+	}
+	return out
+}
+
+func (s *Server) adminListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.st.ListNodes(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "list_nodes", err.Error())
+		return
+	}
+	writeJSON(w, 200, s.toAdminNodeViews(nodes))
+}
+
+func (s *Server) adminCreateNode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID             string `json:"id"`
+		Name           string `json:"name"`
+		Description    string `json:"description"`
+		InternalURL    string `json:"internal_url"`
+		PublicURL      string `json:"public_url"`
+		IngressEnabled bool   `json:"ingress_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", "请求体不是合法 JSON")
+		return
+	}
+	rawTok, node, err := s.st.CreateWorkerNode(r.Context(), store.CreateNodeInput{
+		ID:             body.ID,
+		Name:           body.Name,
+		Description:    body.Description,
+		InternalURL:    body.InternalURL,
+		PublicURL:      body.PublicURL,
+		IngressEnabled: body.IngressEnabled,
+	})
+	if err != nil {
+		s.writeAPIError(w, 400, "create_node", err.Error())
+		return
+	}
+	if strings.TrimSpace(node.InternalURL) != "" {
+		node = s.ProbeNode(r.Context(), node)
+	}
+	writeJSON(w, 201, map[string]any{
+		"token": rawTok,
+		"node":  s.toAdminNodeView(node),
+	})
+}
+
+func (s *Server) adminUpdateNode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID             string  `json:"id"`
+		Name           *string `json:"name"`
+		Description    *string `json:"description"`
+		InternalURL    *string `json:"internal_url"`
+		PublicURL      *string `json:"public_url"`
+		IngressEnabled *bool   `json:"ingress_enabled"`
+		Enabled        *bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", "请求体不是合法 JSON")
+		return
+	}
+	cur, err := s.st.GetNode(r.Context(), body.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			s.writeAPIError(w, 404, "node_not_found", err.Error())
+			return
+		}
+		s.writeAPIError(w, 400, "update_node", err.Error())
+		return
+	}
+	if body.Name != nil {
+		cur.Name = *body.Name
+	}
+	if body.Description != nil {
+		cur.Description = *body.Description
+	}
+	if body.InternalURL != nil {
+		cur.InternalURL = *body.InternalURL
+	}
+	if body.PublicURL != nil {
+		cur.PublicURL = *body.PublicURL
+	}
+	if body.IngressEnabled != nil {
+		cur.IngressEnabled = *body.IngressEnabled
+	}
+	if body.Enabled != nil {
+		cur.Enabled = *body.Enabled
+	}
+	updated, err := s.st.UpdateNode(r.Context(), cur)
+	if err != nil {
+		s.writeAPIError(w, 400, "update_node", err.Error())
+		return
+	}
+	if !updated.IsHub && updated.Enabled && strings.TrimSpace(updated.InternalURL) != "" {
+		updated = s.ProbeNode(r.Context(), updated)
+	}
+	writeJSON(w, 200, s.toAdminNodeView(updated))
+}
+
+func (s *Server) adminRotateNodeToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	id := strings.TrimSpace(body.ID)
+	if id == "" {
+		id = strings.TrimSpace(r.URL.Query().Get("id"))
+	}
+	if id == "" {
+		s.writeAPIError(w, 400, "invalid_request", "缺少节点 id")
+		return
+	}
+	rawTok, node, err := s.st.RotateNodeToken(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			s.writeAPIError(w, 404, "node_not_found", err.Error())
+			return
+		}
+		s.writeAPIError(w, 400, "rotate_node_token", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"token": rawTok,
+		"node":  s.toAdminNodeView(node),
+	})
+}
+
+func (s *Server) adminProbeNodes(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		id = strings.TrimSpace(body.ID)
+	}
+	if id != "" {
+		n, err := s.st.GetNode(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, store.ErrNodeNotFound) {
+				s.writeAPIError(w, 404, "node_not_found", err.Error())
+				return
+			}
+			s.writeAPIError(w, 400, "probe_node", err.Error())
+			return
+		}
+		probed := s.ProbeNode(r.Context(), n)
+		writeJSON(w, 200, map[string]any{"nodes": []adminNodeView{s.toAdminNodeView(probed)}})
+		return
+	}
+	nodes, err := s.ProbeAllNodes(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "probe_nodes", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"nodes": s.toAdminNodeViews(nodes)})
+}
+
+func (s *Server) adminDeleteNode(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		id = strings.TrimSpace(body.ID)
+	}
+	if id == "" {
+		s.writeAPIError(w, 400, "invalid_request", "缺少节点 id")
+		return
+	}
+	err := s.st.DeleteNode(r.Context(), id)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNodeNotFound):
+			s.writeAPIError(w, 404, "node_not_found", err.Error())
+		case errors.Is(err, store.ErrNodeHasProviders):
+			s.writeAPIError(w, 409, "node_has_providers", err.Error())
+		default:
+			s.writeAPIError(w, 400, "delete_node", err.Error())
+		}
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
 // sinceMillis 解析 "24h"/"7d" 类窗口为起始毫秒；空或非法返回 0（全量）。

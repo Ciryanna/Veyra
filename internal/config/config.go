@@ -13,33 +13,40 @@ import (
 	"time"
 )
 
-// Role 是本节点在双节点级联中的身份：
+// Role 是本节点在多节点集群或级联拓扑中的身份：
 //
-//	standalone — 全直连（M1/M2 行为，默认）。单机部署用这个。
-//	primary    — 国内主节点：region=overseas 的 provider 自动改道经
-//	             Tailscale 转发到 egress，其余直连。
-//	egress     — 国外出口节点：就是一个标准 Veyra（行为与 standalone 相同），
-//	             为 primary 签发一个节点 vkey 即可；显式命名只为日志/UI 可辨识。
+//	standalone — 默认单机模式（即 node-1 控制面，也支持扩展副机）。
+//	hub        — 控制面主机（node-1）：持有数据库、超管控制台、团队门户与全部副机调度。
+//	worker     — 无状态副机节点：不建数据库、不启超管端，定期从主机同步只读内存快照并异步回传用量。
+//	primary    — 兼容旧二跳模式（国内主节点转发 overseas 到单一 egress）。
+//	egress     — 兼容旧二跳模式（单一海外出口节点）。
 type Role string
 
 const (
 	RoleStandalone Role = "standalone"
+	RoleHub        Role = "hub"
+	RoleWorker     Role = "worker"
 	RolePrimary    Role = "primary"
 	RoleEgress     Role = "egress"
 )
 
 type Config struct {
 	Env             string // "dev" | "prod"
-	ListenAddr      string // HTTP 监听地址（公网转发面 + 团队门户；未配 AdminListenAddr 时兼载管理端）
-	AdminListenAddr string // 可选：内网/Tailscale 专属超管监听地址（如 100.x.y.z:8081）；设置后公网口不挂 /admin/*
-	DBPath          string // SQLite 文件路径
+	ListenAddr      string // HTTP 监听地址（公网转发面 + 团队门户；worker 可设 off 关闭对外接入口）
+	AdminListenAddr string // 可选：内网/Tailscale 专属超管监听地址（如 100.x.y.z:8081）；设置后公网口不挂 /admin/* 与 /internal/*
+	DBPath          string // SQLite 文件路径（worker 模式不使用）
 	AdminToken      string // 管理端令牌；空 = 不注册管理路由
 	Role            Role
 
-	// EgressURL/EgressKey 仅 primary 模式使用：
-	// egress 节点的 Tailscale 地址（如 http://100.64.0.2:8080，不含 /v1）
-	// 与 egress 上签发的节点 vkey。真实上游凭证只存在 egress 的库里——
-	// primary 上 overseas provider 的 base_url/api_key 是占位符，不参与转发。
+	// 多节点集群参数：
+	NodeID             string        // VEYRA_NODE_ID：主机默认 node-1；worker 模式必填
+	HubURL             string        // VEYRA_HUB_URL：worker 必填，主机内网基址（如 http://100.64.0.1:8081）
+	NodeToken          string        // VEYRA_NODE_TOKEN：worker 必填，主机签发的 vn-... 令牌
+	InternalListenAddr string        // VEYRA_INTERNAL_LISTEN：worker 内网监听口（默认 :9090，承载 /internal/relay 与探活）
+	InternalURL        string        // VEYRA_INTERNAL_URL：本机可被集群其他节点直连的 Tailscale 内网基址
+	SyncInterval       time.Duration // VEYRA_SYNC_INTERVAL：worker 同步快照间隔（默认 10s）
+
+	// EgressURL/EgressKey 仅兼容旧 primary 模式使用。
 	EgressURL string
 	EgressKey string
 
@@ -56,18 +63,50 @@ type Config struct {
 // "带错误配置也能跑"会把问题推迟到最难排查的运行期。
 func LoadFromEnv() (Config, error) {
 	cfg := Config{
-		Env:             envOr("VEYRA_ENV", "prod"),
-		ListenAddr:      envOr("VEYRA_LISTEN", ":8080"),
-		AdminListenAddr: strings.TrimSpace(os.Getenv("VEYRA_ADMIN_LISTEN")),
-		DBPath:          envOr("VEYRA_DB", "veyra.db"),
-		AdminToken:      strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
-		Role:            Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
-		EgressURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_EGRESS_URL")), "/"),
-		EgressKey:   strings.TrimSpace(os.Getenv("VEYRA_EGRESS_KEY")),
-		CBThreshold: 5,
-		CBCooldown:  30 * time.Second,
-		RetryMax:    1,
-		CryptoKey:   strings.TrimSpace(os.Getenv("VEYRA_CRYPTO_KEY")),
+		Env:                envOr("VEYRA_ENV", "prod"),
+		ListenAddr:         strings.TrimSpace(os.Getenv("VEYRA_LISTEN")),
+		AdminListenAddr:    strings.TrimSpace(os.Getenv("VEYRA_ADMIN_LISTEN")),
+		DBPath:             strings.TrimSpace(os.Getenv("VEYRA_DB")),
+		AdminToken:         strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
+		Role:               Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
+		NodeID:             strings.TrimSpace(os.Getenv("VEYRA_NODE_ID")),
+		HubURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_HUB_URL")), "/"),
+		NodeToken:          strings.TrimSpace(os.Getenv("VEYRA_NODE_TOKEN")),
+		InternalListenAddr: strings.TrimSpace(os.Getenv("VEYRA_INTERNAL_LISTEN")),
+		InternalURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_INTERNAL_URL")), "/"),
+		SyncInterval:       10 * time.Second,
+		EgressURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_EGRESS_URL")), "/"),
+		EgressKey:          strings.TrimSpace(os.Getenv("VEYRA_EGRESS_KEY")),
+		CBThreshold:        5,
+		CBCooldown:         30 * time.Second,
+		RetryMax:           1,
+		CryptoKey:          strings.TrimSpace(os.Getenv("VEYRA_CRYPTO_KEY")),
+	}
+	if cfg.Role == RoleWorker {
+		switch strings.ToLower(cfg.ListenAddr) {
+		case "off", "disabled", "none":
+			cfg.ListenAddr = ""
+		}
+		if cfg.InternalListenAddr == "" {
+			cfg.InternalListenAddr = ":9090"
+		}
+	} else {
+		if cfg.ListenAddr == "" {
+			cfg.ListenAddr = ":8080"
+		}
+		if cfg.DBPath == "" {
+			cfg.DBPath = "veyra.db"
+		}
+		if cfg.NodeID == "" {
+			cfg.NodeID = "node-1"
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("VEYRA_SYNC_INTERVAL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("VEYRA_SYNC_INTERVAL 必须为正数时长（如 10s），当前 %q", raw)
+		}
+		cfg.SyncInterval = d
 	}
 	if raw := strings.TrimSpace(os.Getenv("VEYRA_CB_THRESHOLD")); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -93,13 +132,25 @@ func LoadFromEnv() (Config, error) {
 	if cfg.Env != "dev" && cfg.Env != "prod" {
 		return Config{}, fmt.Errorf("VEYRA_ENV 只接受 dev|prod，当前 %q", cfg.Env)
 	}
-	if cfg.DBPath == "" {
-		return Config{}, fmt.Errorf("VEYRA_DB 不能为空")
-	}
 	switch cfg.Role {
-	case RoleStandalone, RolePrimary, RoleEgress:
+	case RoleStandalone, RoleHub, RoleWorker, RolePrimary, RoleEgress:
 	default:
-		return Config{}, fmt.Errorf("VEYRA_ROLE 只接受 standalone|primary|egress，当前 %q", cfg.Role)
+		return Config{}, fmt.Errorf("VEYRA_ROLE 只接受 standalone|hub|worker|primary|egress，当前 %q", cfg.Role)
+	}
+	if cfg.Role == RoleWorker {
+		if cfg.NodeID == "" || cfg.HubURL == "" || cfg.NodeToken == "" {
+			return Config{}, fmt.Errorf("VEYRA_ROLE=worker 需要配置 VEYRA_NODE_ID、VEYRA_HUB_URL 与 VEYRA_NODE_TOKEN")
+		}
+		if cfg.AdminListenAddr != "" || cfg.AdminToken != "" {
+			return Config{}, fmt.Errorf("VEYRA_ROLE=worker 副机不托管管理控制台，无需 VEYRA_ADMIN_LISTEN / VEYRA_ADMIN_TOKEN")
+		}
+		if cfg.ListenAddr != "" && cfg.ListenAddr == cfg.InternalListenAddr {
+			return Config{}, fmt.Errorf("VEYRA_LISTEN 与 VEYRA_INTERNAL_LISTEN 不能相同（%s）", cfg.ListenAddr)
+		}
+	} else {
+		if cfg.DBPath == "" {
+			return Config{}, fmt.Errorf("VEYRA_DB 不能为空")
+		}
 	}
 	// primary 必须知道往哪转：缺 egress 配置的 primary 会在运行期把
 	// overseas 请求 502 掉，启动期就拒绝。

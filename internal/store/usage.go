@@ -49,7 +49,9 @@ type UsageEvent struct {
 }
 
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
-	e.CreatedAt = time.Now().UnixMilli()
+	if e.CreatedAt <= 0 {
+		e.CreatedAt = time.Now().UnixMilli()
+	}
 	var providerID any
 	if e.ProviderID > 0 {
 		providerID = e.ProviderID

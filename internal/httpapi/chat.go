@@ -98,7 +98,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				s.writeAPIError(w, http.StatusInternalServerError, "marshal", merr.Error())
 				return
 			}
-			if resp, err = s.doUpstreamWithHeaders(r.Context(), chosen.Provider.Name, spec.method, spec.url, spec.headers, spec.body); err != nil {
+			if resp, err = s.doUpstreamForTarget(r.Context(), chosen.Provider.NodeID, chosen.Provider.Name, spec.method, spec.url, spec.headers, spec.body); err != nil {
 				s.writeUpstreamError(w, r, &ev, start, err)
 				return
 			}
@@ -130,7 +130,7 @@ func (s *Server) recordUsage(ctx context.Context, ev store.UsageEvent) {
 	)
 	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := s.st.InsertUsageEvent(c, ev); err != nil {
+	if err := s.data.InsertUsageEvent(c, ev); err != nil {
 		s.log.Error("落用量失败", "err", err, "model", ev.Model, "endpoint", ev.Endpoint)
 	}
 }

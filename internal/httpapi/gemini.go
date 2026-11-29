@@ -80,17 +80,17 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 // 包含启用中的 gemini 路由与 gemini 白名单模型，并按团队权限过滤。
 func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 	vk := CurrentVKey(r.Context())
-	routes, err := s.st.ListEnabledRoutes(r.Context())
+	routes, err := s.data.ListEnabledRoutes(r.Context())
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "list_routes", err.Error())
 		return
 	}
-	models, err := s.st.ListModels(r.Context())
+	models, err := s.data.ListModels(r.Context())
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "list_models", err.Error())
 		return
 	}
-	providers, err := s.st.ListProviders(r.Context())
+	providers, err := s.data.ListProviders(r.Context())
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "list_providers", err.Error())
 		return
