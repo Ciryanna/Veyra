@@ -292,6 +292,93 @@ export function EmptyState({
   )
 }
 
+export function Drawer({
+  open,
+  title,
+  description,
+  headerExtra,
+  onClose,
+  children,
+  footer,
+  footerLeft,
+  width = 'max-w-[540px]',
+}: {
+  open: boolean
+  title: string
+  description?: string
+  headerExtra?: ReactNode
+  onClose: () => void
+  children: ReactNode
+  footer?: ReactNode
+  footerLeft?: ReactNode
+  width?: string
+}) {
+  useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-40 flex justify-end bg-black/35"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div
+        className={cn(
+          'e-drawer-panel flex h-full w-full flex-col border-l border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] shadow-[var(--e-shadow-lg)]',
+          width,
+        )}
+      >
+        <div className="shrink-0 border-b border-[var(--e-border)] px-6 py-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h3 className="truncate text-[17px] font-semibold leading-snug text-[var(--e-text)]">
+                {title}
+              </h3>
+              {description && (
+                <p className="mt-1 text-[13px] text-[var(--e-muted)]">{description}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label="关闭侧边抽屉"
+              onClick={onClose}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--e-muted)] transition-colors hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]"
+            >
+              <IconX size={16} />
+            </button>
+          </div>
+          {headerExtra && <div className="mt-3">{headerExtra}</div>}
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
+
+        {(footer || footerLeft) && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--e-border)] bg-[var(--e-surface)] px-6 py-3.5">
+            <div className="flex items-center gap-2">{footerLeft}</div>
+            <div className="flex items-center gap-2">{footer}</div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function Dialog({
   open,
   title,

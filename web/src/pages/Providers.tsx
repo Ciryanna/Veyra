@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, type ModelRow, type ProviderInput, type ProviderRow } from '../api'
-import { IconPlus, IconSearch, IconShield } from '../components/icons'
+import { IconChevronRight, IconPlus, IconSearch, IconShield } from '../components/icons'
 import {
   Alert,
   Badge,
   Button,
   Dialog,
+  Drawer,
   EmptyState,
   Field,
   Input,
   Segmented,
   Select,
 } from '../components/ui'
-import { fmtPrice, fmtTime } from '../lib/utils'
+import { cn, fmtPrice, fmtTime } from '../lib/utils'
 
 const EMPTY_PROVIDER: ProviderInput = {
   name: '',
@@ -41,16 +42,18 @@ export default function Providers({
   const [query, setQuery] = useState('')
   const [regionFilter, setRegionFilter] = useState<'all' | 'domestic' | 'overseas'>('all')
 
-  // Provider 登记/编辑弹窗
-  const [modalOpen, setModalOpen] = useState(false)
-  const [editing, setEditing] = useState(false)
+  // 右侧抽屉状态：新建上游 或 查看/编辑已有上游（含白名单模型 + 基础配置双页签）
+  const [drawerMode, setDrawerMode] = useState<'closed' | 'create' | 'detail'>('closed')
+  const [selectedName, setSelectedName] = useState<string | null>(null)
+  const [detailTab, setDetailTab] = useState<'whitelist' | 'config'>('whitelist')
+
+  // Provider 表单
   const [form, setForm] = useState<ProviderInput>(EMPTY_PROVIDER)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirmDel, setConfirmDel] = useState<ProviderRow | null>(null)
 
-  // Provider 白名单模型管理弹窗
-  const [wlProvider, setWlProvider] = useState<ProviderRow | null>(null)
+  // 白名单模型表单
   const [mName, setMName] = useState('')
   const [mUpstream, setMUpstream] = useState('')
   const [mPriceIn, setMPriceIn] = useState('')
@@ -97,20 +100,34 @@ export default function Providers({
     })
   }, [rows, query, regionFilter])
 
-  const wlModels = useMemo(
-    () => (wlProvider ? (modelsByProvider.get(wlProvider.name) ?? []) : []),
-    [wlProvider, modelsByProvider],
+  const selectedProvider = useMemo(
+    () => (selectedName ? (rows.find((r) => r.name === selectedName) ?? null) : null),
+    [rows, selectedName],
   )
 
-  function openCreate() {
-    setEditing(false)
-    setForm(EMPTY_PROVIDER)
+  const wlModels = useMemo(
+    () => (selectedProvider ? (modelsByProvider.get(selectedProvider.name) ?? []) : []),
+    [selectedProvider, modelsByProvider],
+  )
+
+  function closeDrawer() {
+    setDrawerMode('closed')
+    setSelectedName(null)
     setErr('')
-    setModalOpen(true)
+    resetModelForm()
   }
 
-  function openEdit(p: ProviderRow) {
-    setEditing(true)
+  function openCreate() {
+    setSelectedName(null)
+    setForm(EMPTY_PROVIDER)
+    setErr('')
+    resetModelForm()
+    setDrawerMode('create')
+  }
+
+  function openDetail(p: ProviderRow, tab: 'whitelist' | 'config' = 'whitelist') {
+    setSelectedName(p.name)
+    setDetailTab(tab)
     setForm({
       name: p.name,
       kind: p.kind,
@@ -119,21 +136,36 @@ export default function Providers({
       region: p.region,
     })
     setErr('')
-    setModalOpen(true)
+    resetModelForm()
+    setDrawerMode('detail')
   }
 
   async function saveProvider() {
     setErr('')
-    if (!form.name.trim() || !form.base_url.trim()) {
+    const trimmedName = form.name.trim()
+    if (!trimmedName || !form.base_url.trim()) {
       setErr('名称与 Base URL 必填')
       return
     }
+    const isCreate = drawerMode === 'create'
     setBusy(true)
     try {
-      await api('PUT', '/admin/api/providers', form)
-      setModalOpen(false)
-      onNotify(editing ? `已更新上游 ${form.name}` : `已登记上游 ${form.name}，请继续添加白名单模型`)
+      await api('PUT', '/admin/api/providers', {
+        ...form,
+        name: trimmedName,
+        base_url: form.base_url.trim(),
+      })
       await load()
+      if (isCreate) {
+        onNotify(`已登记上游 ${trimmedName}，请继续添加白名单模型`)
+        setSelectedName(trimmedName)
+        setDetailTab('whitelist')
+        setForm({ ...form, name: trimmedName, api_key: '' })
+        setDrawerMode('detail')
+      } else {
+        onNotify(`已保存上游 ${trimmedName} 的基础配置`)
+        setForm((prev) => ({ ...prev, api_key: '' }))
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -158,6 +190,9 @@ export default function Providers({
     try {
       await api('DELETE', `/admin/api/providers?name=${encodeURIComponent(target.name)}`)
       onNotify(`已删除上游 ${target.name}`)
+      if (selectedName === target.name) {
+        closeDrawer()
+      }
       await load()
     } catch (e) {
       onError(e)
@@ -165,11 +200,6 @@ export default function Providers({
   }
 
   // ---- 白名单模型管理 ----
-
-  function openWhitelist(p: ProviderRow) {
-    setWlProvider(p)
-    resetModelForm()
-  }
 
   function resetModelForm() {
     setMEditing(false)
@@ -190,7 +220,7 @@ export default function Providers({
   }
 
   async function saveModel() {
-    if (!wlProvider) return
+    if (!selectedProvider) return
     setMErr('')
     if (!mName.trim()) {
       setMErr('对外模型名必填')
@@ -205,7 +235,7 @@ export default function Providers({
     setMBusy(true)
     try {
       await api('PUT', '/admin/api/models', {
-        provider: wlProvider.name,
+        provider: selectedProvider.name,
         name: mName.trim(),
         upstream_model: mUpstream.trim(),
         price_in_per_mtok: inP,
@@ -213,8 +243,8 @@ export default function Providers({
       })
       onNotify(
         mEditing
-          ? `已更新白名单模型 ${wlProvider.name}/${mName.trim()}`
-          : `已加入白名单 ${wlProvider.name}/${mName.trim()}`,
+          ? `已更新白名单模型 ${selectedProvider.name}/${mName.trim()}`
+          : `已加入白名单 ${selectedProvider.name}/${mName.trim()}`,
       )
       resetModelForm()
       await load()
@@ -246,11 +276,17 @@ export default function Providers({
         `/admin/api/models?provider=${encodeURIComponent(m.provider)}&name=${encodeURIComponent(m.name)}`,
       )
       onNotify(`已从白名单移除 ${m.provider}/${m.name}`)
+      if (mEditing && mName === m.name) {
+        resetModelForm()
+      }
       await load()
     } catch (e) {
       onError(e)
     }
   }
+
+  const isDetailOpen = drawerMode === 'detail' && selectedProvider !== null
+  const isCreateOpen = drawerMode === 'create'
 
   return (
     <div className="flex flex-col gap-5">
@@ -264,7 +300,7 @@ export default function Providers({
             <Badge tone="outline">{models.filter((m) => m.enabled).length} 白名单模型</Badge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            管理 BYOK 上游凭证、区域与每个 Provider 严格允许调用的模型白名单及单价
+            管理 BYOK 上游凭证、区域与每个 Provider 严格允许调用的模型白名单；点击任意行在右侧展开编辑
           </p>
         </div>
 
@@ -276,7 +312,7 @@ export default function Providers({
 
       <Alert tone="info">
         严格白名单已开启：直连 <code className="font-mono">provider/model</code> 或路由转发均<strong>仅放行白名单中启用中的模型</strong>，未登记模型一律返回{' '}
-        <code className="font-mono">403 model_not_allowed</code>。点击各行「白名单」即可增删模型与配置单价。
+        <code className="font-mono">403 model_not_allowed</code>。点击任意上游行即可从右侧拉出白名单与配置抽屉。
       </Alert>
 
       {rows.length > 0 && (
@@ -323,11 +359,10 @@ export default function Providers({
               <thead>
                 <tr>
                   <th>名称</th>
-                  <th>协议类型</th>
+                  <th>协议</th>
                   <th>区域</th>
                   <th>白名单模型</th>
                   <th>Base URL</th>
-                  <th>Key</th>
                   <th>状态</th>
                   <th className="num">操作</th>
                 </tr>
@@ -335,7 +370,7 @@ export default function Providers({
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
+                    <td colSpan={7} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
                       没有匹配当前筛选条件的上游
                     </td>
                   </tr>
@@ -343,51 +378,50 @@ export default function Providers({
                   filtered.map((p) => {
                     const pModels = modelsByProvider.get(p.name) ?? []
                     const enabledCount = pModels.filter((m) => m.enabled).length
+                    const active = isDetailOpen && selectedProvider?.name === p.name
                     return (
-                      <tr key={p.name}>
+                      <tr
+                        key={p.name}
+                        onClick={() => openDetail(p, 'whitelist')}
+                        className={cn('cursor-pointer', active && 'is-active')}
+                      >
                         <td className="whitespace-nowrap font-mono font-semibold text-[var(--e-text)]">
                           {p.name}
                         </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           <Badge tone="outline">{p.kind}</Badge>
                         </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           <Badge tone={p.region === 'overseas' ? 'accent' : 'outline'}>
                             {p.region === 'overseas' ? '国外' : '国内'}
                           </Badge>
                         </td>
                         <td className="whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => openWhitelist(p)}
-                            className="inline-flex items-center gap-1.5 rounded-full transition-colors hover:opacity-80"
-                          >
-                            <Badge tone={enabledCount > 0 ? 'primary' : 'warning'}>
-                              {enabledCount}/{pModels.length} 模型
-                            </Badge>
-                          </button>
+                          <Badge tone={enabledCount > 0 ? 'primary' : 'warning'}>
+                            {enabledCount}/{pModels.length} 模型
+                          </Badge>
                         </td>
                         <td
-                          className="max-w-[160px] truncate font-mono text-[13px] text-[var(--e-muted)]"
+                          className="max-w-[150px] truncate font-mono text-[13px] text-[var(--e-muted)]"
                           title={p.base_url}
                         >
                           {p.base_url}
                         </td>
-                        <td className="whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]">
-                          {p.api_key_masked}
-                        </td>
-                        <td>
+                        <td className="whitespace-nowrap">
                           <Badge tone={p.enabled ? 'success' : 'warning'}>
                             {p.enabled ? '启用' : '禁用'}
                           </Badge>
                         </td>
-                        <td className="num whitespace-nowrap">
-                          <div className="inline-flex items-center gap-0.5">
+                        <td
+                          className="num whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1">
                             <Button
                               size="sm"
                               variant="ghost"
                               className="gap-1 px-2"
-                              onClick={() => openWhitelist(p)}
+                              onClick={() => openDetail(p, 'whitelist')}
                             >
                               <IconShield size={14} />
                               <span>白名单</span>
@@ -395,26 +429,11 @@ export default function Providers({
                             <Button
                               size="sm"
                               variant="ghost"
-                              className="px-2"
-                              onClick={() => openEdit(p)}
+                              className="gap-0.5 px-2"
+                              onClick={() => openDetail(p, 'config')}
                             >
-                              编辑
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="px-2"
-                              onClick={() => toggleProvider(p)}
-                            >
-                              {p.enabled ? '禁用' : '启用'}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="px-2 text-[var(--e-danger)]"
-                              onClick={() => setConfirmDel(p)}
-                            >
-                              删除
+                              <span>配置</span>
+                              <IconChevronRight size={14} className="text-[var(--e-muted)]" />
                             </Button>
                           </div>
                         </td>
@@ -431,208 +450,280 @@ export default function Providers({
         </>
       )}
 
-      {/* 白名单模型管理弹窗 */}
-      <Dialog
-        open={wlProvider !== null}
-        title={`白名单模型：${wlProvider?.name ?? ''}`}
-        description="只有在此列表且处于「放行」状态的模型才允许调用或加入路由。价格单位为 USD / 百万 token（留空 = 不改价）。"
-        maxWidth="max-w-3xl"
-        onClose={() => setWlProvider(null)}
+      {/* 右侧抽屉：登记新上游 / 编辑已有上游（含白名单模型 & 基础配置双页签） */}
+      <Drawer
+        open={isCreateOpen || isDetailOpen}
+        title={isCreateOpen ? '登记新上游' : `上游配置：${selectedProvider?.name ?? ''}`}
+        description={
+          isCreateOpen
+            ? '名称同时作为直连路由前缀（如 deepseek/deepseek-chat），登记后可立即添加白名单模型。'
+            : detailTab === 'whitelist'
+              ? '只有处于「放行」状态的白名单模型才允许直连调用或加入虚拟路由。'
+              : '修改上游连接地址、协议或区域；API Key 留空则保持原有密钥不变。'
+        }
+        width="max-w-[600px]"
+        onClose={closeDrawer}
+        headerExtra={
+          isDetailOpen && selectedProvider ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Segmented<'whitelist' | 'config'>
+                value={detailTab}
+                onChange={setDetailTab}
+                options={[
+                  { value: 'whitelist', label: `白名单模型 (${wlModels.length})` },
+                  { value: 'config', label: '基础配置' },
+                ]}
+              />
+              <div className="flex items-center gap-1.5">
+                <Badge tone="outline">{selectedProvider.kind}</Badge>
+                <Badge tone={selectedProvider.enabled ? 'success' : 'warning'}>
+                  {selectedProvider.enabled ? '启用中' : '已禁用'}
+                </Badge>
+              </div>
+            </div>
+          ) : undefined
+        }
+        footerLeft={
+          isDetailOpen && selectedProvider ? (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => toggleProvider(selectedProvider)}
+              >
+                {selectedProvider.enabled ? '禁用上游' : '启用上游'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-[var(--e-danger)]"
+                onClick={() => setConfirmDel(selectedProvider)}
+              >
+                删除上游
+              </Button>
+            </>
+          ) : undefined
+        }
         footer={
-          <Button variant="outline" onClick={() => setWlProvider(null)}>
-            完成
-          </Button>
+          isCreateOpen || detailTab === 'config' ? (
+            <>
+              <Button variant="outline" onClick={closeDrawer}>
+                取消
+              </Button>
+              <Button onClick={saveProvider} disabled={busy}>
+                {busy ? '保存中…' : isCreateOpen ? '登记上游' : '保存修改'}
+              </Button>
+            </>
+          ) : (
+            <Button variant="outline" onClick={closeDrawer}>
+              完成
+            </Button>
+          )
         }
       >
-        <div className="flex flex-col gap-4">
-          <div className="rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
-            <div className="grid gap-3 sm:grid-cols-4">
-              <Field label="对外模型名" hint="不含前缀">
-                <Input
-                  value={mName}
-                  disabled={mEditing}
-                  placeholder="deepseek-chat"
-                  onChange={(e) => setMName(e.target.value)}
-                />
-              </Field>
-              <Field label="上游模型名" hint="留空 = 同名">
-                <Input
-                  value={mUpstream}
-                  placeholder="默认同名"
-                  onChange={(e) => setMUpstream(e.target.value)}
-                />
-              </Field>
-              <Field label="输入 $/Mtok" hint="如 0.27">
-                <Input
-                  value={mPriceIn}
-                  placeholder="0.27"
-                  inputMode="decimal"
-                  onChange={(e) => setMPriceIn(e.target.value)}
-                />
-              </Field>
-              <Field label="输出 $/Mtok" hint="如 1.10">
-                <Input
-                  value={mPriceOut}
-                  placeholder="1.10"
-                  inputMode="decimal"
-                  onChange={(e) => setMPriceOut(e.target.value)}
-                />
-              </Field>
-            </div>
-            <div className="mt-3 flex items-center justify-between gap-2">
-              <div className="text-[12px] text-[var(--e-danger)]">{mErr}</div>
-              <div className="flex items-center gap-2">
+        {isDetailOpen && detailTab === 'whitelist' ? (
+          <div className="flex flex-col gap-5">
+            <div className="rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-[13px] font-semibold text-[var(--e-text)]">
+                  {mEditing ? `编辑模型：${mName}` : '新增白名单模型'}
+                </span>
                 {mEditing && (
-                  <Button size="sm" variant="ghost" onClick={resetModelForm}>
+                  <button
+                    type="button"
+                    onClick={resetModelForm}
+                    className="text-[12px] text-[var(--e-primary)] hover:underline"
+                  >
                     取消编辑
-                  </Button>
+                  </button>
                 )}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="对外模型名" hint="不含前缀，如 deepseek-chat">
+                  <Input
+                    value={mName}
+                    disabled={mEditing}
+                    placeholder="deepseek-chat"
+                    onChange={(e) => setMName(e.target.value)}
+                  />
+                </Field>
+                <Field label="上游模型名" hint="留空 = 与对外模型名一致">
+                  <Input
+                    value={mUpstream}
+                    placeholder="默认同名"
+                    onChange={(e) => setMUpstream(e.target.value)}
+                  />
+                </Field>
+                <Field label="输入单价（$/Mtok）" hint="USD / 百万 token，如 0.27">
+                  <Input
+                    value={mPriceIn}
+                    placeholder="0.27"
+                    inputMode="decimal"
+                    onChange={(e) => setMPriceIn(e.target.value)}
+                  />
+                </Field>
+                <Field label="输出单价（$/Mtok）" hint="USD / 百万 token，如 1.10">
+                  <Input
+                    value={mPriceOut}
+                    placeholder="1.10"
+                    inputMode="decimal"
+                    onChange={(e) => setMPriceOut(e.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="mt-3.5 flex items-center justify-between gap-2">
+                <div className="text-[12px] text-[var(--e-danger)]">{mErr}</div>
                 <Button size="sm" onClick={saveModel} disabled={mBusy}>
                   <IconPlus size={14} />
                   <span>{mEditing ? '保存模型' : '加入白名单'}</span>
                 </Button>
               </div>
             </div>
-          </div>
 
-          {wlModels.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[var(--e-border)] py-8 text-center text-[13px] text-[var(--e-muted)]">
-              该 Provider 尚未添加任何白名单模型，当前无法被调用。请在上方添加至少一个模型。
-            </div>
-          ) : (
-            <div className="e-table-wrap max-h-[320px] overflow-y-auto">
-              <table className="e-table">
-                <thead>
-                  <tr>
-                    <th>模型名</th>
-                    <th>上游名</th>
-                    <th className="num">输入 $/M</th>
-                    <th className="num">输出 $/M</th>
-                    <th>状态</th>
-                    <th className="num">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] font-semibold text-[var(--e-text)]">
+                  已登记模型（{wlModels.length}）
+                </span>
+                <span className="text-[12px] text-[var(--e-muted)]">
+                  单价单位：USD / 百万 token
+                </span>
+              </div>
+
+              {wlModels.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-[var(--e-border)] py-8 text-center text-[13px] text-[var(--e-muted)]">
+                  该 Provider 尚未添加任何白名单模型，当前无法被调用。请在上方添加至少一个模型。
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
                   {wlModels.map((m) => (
-                    <tr key={m.name}>
-                      <td className="whitespace-nowrap font-mono text-[13px] font-medium text-[var(--e-primary)]">
-                        {m.name}
-                      </td>
-                      <td className="whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]">
-                        {m.upstream_model}
-                      </td>
-                      <td className="num font-mono text-[13px]">{fmtPrice(m.price_in_per_mtok)}</td>
-                      <td className="num font-mono text-[13px]">{fmtPrice(m.price_out_per_mtok)}</td>
-                      <td>
-                        <Badge tone={m.enabled ? 'success' : 'warning'}>
-                          {m.enabled ? '放行' : '禁用'}
-                        </Badge>
-                      </td>
-                      <td className="num whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <Button size="sm" variant="ghost" onClick={() => startEditModel(m)}>
+                    <div
+                      key={m.name}
+                      className={cn(
+                        'flex flex-col gap-2 rounded-lg border border-[var(--e-border)] bg-[var(--e-surface)] p-3 transition-colors duration-150',
+                        mEditing && mName === m.name && 'border-[var(--e-primary)] bg-[var(--e-primary-soft)]',
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[14px] font-semibold text-[var(--e-primary)]">
+                              {m.name}
+                            </span>
+                            <Badge tone={m.enabled ? 'success' : 'warning'}>
+                              {m.enabled ? '放行' : '禁用'}
+                            </Badge>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[12px] text-[var(--e-muted)]">
+                            上游：{m.upstream_model}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="px-2"
+                            onClick={() => startEditModel(m)}
+                          >
                             编辑
                           </Button>
-                          <Button size="sm" variant="ghost" onClick={() => toggleModel(m)}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="px-2"
+                            onClick={() => toggleModel(m)}
+                          >
                             {m.enabled ? '禁用' : '放行'}
                           </Button>
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="text-[var(--e-danger)]"
+                            className="px-2 text-[var(--e-danger)]"
                             onClick={() => removeModel(m)}
                           >
                             移除
                           </Button>
                         </div>
-                      </td>
-                    </tr>
+                      </div>
+                      <div className="flex items-center gap-4 border-t border-[var(--e-border)] pt-2 font-mono text-[12px] text-[var(--e-muted)]">
+                        <span>输入：{fmtPrice(m.price_in_per_mtok)}</span>
+                        <span>输出：{fmtPrice(m.price_out_per_mtok)}</span>
+                      </div>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </Dialog>
-
-      {/* 登记 / 编辑 Provider 弹窗 */}
-      <Dialog
-        open={modalOpen}
-        title={editing ? `编辑上游：${form.name}` : '登记新上游'}
-        description={
-          editing
-            ? '修改连接地址、协议或区域；API Key 留空则保持原有密钥不变。'
-            : '名称同时作为直连路由前缀（如 deepseek/deepseek-chat）。登记后请在白名单中添加允许调用的模型。'
-        }
-        onClose={() => setModalOpen(false)}
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setModalOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={saveProvider} disabled={busy}>
-              {busy ? '保存中…' : editing ? '保存修改' : '登记上游'}
-            </Button>
-          </>
-        }
-      >
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="名称（路由前缀）" hint="直连 model 写作 name/model">
-            <Input
-              value={form.name}
-              disabled={editing}
-              placeholder="deepseek"
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-            />
-          </Field>
-          <Field label="协议类型">
-            <Select
-              value={form.kind}
-              onChange={(e) => setForm({ ...form, kind: e.target.value })}
-            >
-              <option value="openai-compat">openai-compat</option>
-              <option value="anthropic">anthropic (/v1/messages)</option>
-              <option value="gemini">gemini (原生 / Decisions)</option>
-              <option value="systemone">systemone (TypeSafe Jev)</option>
-            </Select>
-          </Field>
-          <Field label="区域" hint="primary 模式下国外上游经 egress 转发">
-            <Select
-              value={form.region}
-              onChange={(e) => setForm({ ...form, region: e.target.value })}
-            >
-              <option value="domestic">国内（直连）</option>
-              <option value="overseas">国外（可级联出口）</option>
-            </Select>
-          </Field>
-          <Field
-            label="API Key"
-            hint={editing ? '留空 = 保留原密钥' : '保存后仅展示前后脱敏位'}
-          >
-            <Input
-              type="password"
-              value={form.api_key}
-              placeholder={editing ? '（不修改请留空）' : 'sk-...'}
-              onChange={(e) => setForm({ ...form, api_key: e.target.value })}
-            />
-          </Field>
-          <div className="sm:col-span-2">
-            <Field
-              label="Base URL"
-              hint="与对应 SDK 的 base_url 一致：OpenAI/Anthropic 含 /v1，Gemini 含 /v1beta"
-            >
-              <Input
-                value={form.base_url}
-                placeholder="https://api.deepseek.com/v1"
-                onChange={(e) => setForm({ ...form, base_url: e.target.value })}
-              />
-            </Field>
           </div>
-        </div>
-        {err && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{err}</p>}
-      </Dialog>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {isDetailOpen && selectedProvider && (
+              <div className="flex items-center justify-between rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] px-3.5 py-2.5 text-[12px]">
+                <span className="text-[var(--e-muted)]">当前保存的 Key</span>
+                <span className="font-mono text-[var(--e-text)]">
+                  {selectedProvider.api_key_masked}
+                </span>
+              </div>
+            )}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="名称（路由前缀）" hint="直连 model 写作 name/model">
+                <Input
+                  value={form.name}
+                  disabled={!isCreateOpen}
+                  placeholder="deepseek"
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                />
+              </Field>
+              <Field label="协议类型">
+                <Select
+                  value={form.kind}
+                  onChange={(e) => setForm({ ...form, kind: e.target.value })}
+                >
+                  <option value="openai-compat">openai-compat</option>
+                  <option value="anthropic">anthropic (/v1/messages)</option>
+                  <option value="gemini">gemini (原生 / Decisions)</option>
+                  <option value="systemone">systemone (TypeSafe Jev)</option>
+                </Select>
+              </Field>
+              <Field label="区域" hint="primary 模式下国外上游经 egress 转发">
+                <Select
+                  value={form.region}
+                  onChange={(e) => setForm({ ...form, region: e.target.value })}
+                >
+                  <option value="domestic">国内（直连）</option>
+                  <option value="overseas">国外（可级联出口）</option>
+                </Select>
+              </Field>
+              <Field
+                label="API Key"
+                hint={!isCreateOpen ? '留空 = 保留原密钥' : '保存后仅展示前后脱敏位'}
+              >
+                <Input
+                  type="password"
+                  value={form.api_key}
+                  placeholder={!isCreateOpen ? '（不修改请留空）' : 'sk-...'}
+                  onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+                />
+              </Field>
+              <div className="sm:col-span-2">
+                <Field
+                  label="Base URL"
+                  hint="与对应 SDK 的 base_url 一致：OpenAI/Anthropic 含 /v1，Gemini 含 /v1beta"
+                >
+                  <Input
+                    value={form.base_url}
+                    placeholder="https://api.deepseek.com/v1"
+                    onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+                  />
+                </Field>
+              </div>
+            </div>
+            {err && <p className="text-[13px] text-[var(--e-danger)]">{err}</p>}
+          </div>
+        )}
+      </Drawer>
 
-      {/* 删除 Provider 确认弹窗 */}
+      {/* 删除 Provider 确认弹窗（高风险操作保持居中确认） */}
       <Dialog
         open={confirmDel !== null}
         title="确认删除上游"
