@@ -1,0 +1,473 @@
+// Command veyra 是 Veyra 自用 BYOK LLM 网关的单二进制入口与 CLI 配置面。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/Ciryanna/Veyra/internal/config"
+	"github.com/Ciryanna/Veyra/internal/httpapi"
+	"github.com/Ciryanna/Veyra/internal/provider"
+	"github.com/Ciryanna/Veyra/internal/store"
+)
+
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printUsage(stdout)
+		return nil
+	}
+
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		return err
+	}
+
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.SetCryptoKey(cfg.CryptoKey); err != nil {
+		return err
+	}
+	if err := st.Migrate(ctx); err != nil {
+		return err
+	}
+
+	switch args[0] {
+	case "serve":
+		return runServe(ctx, cfg, st, stderr)
+	case "provider":
+		return runProvider(ctx, st, args[1:], stdout)
+	case "model":
+		return runModel(ctx, st, args[1:], stdout)
+	case "vkey":
+		return runVKey(ctx, st, args[1:], stdout)
+	case "usage":
+		return runUsage(ctx, st, args[1:], stdout)
+	case "crypto":
+		return runCrypto(ctx, st, args[1:], stdout)
+	default:
+		printUsage(stderr)
+		return fmt.Errorf("未知子命令 %q", args[0])
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `Veyra — 自用 BYOK LLM 网关
+
+用法:
+  veyra serve
+  veyra provider add --name N [--kind K] --base-url U [--api-key K] [--region R]
+  veyra provider list|enable|disable|remove
+  veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
+  veyra model list|remove
+  veyra vkey add --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
+  veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
+  veyra vkey list|enable|disable|remove
+  veyra usage [--by vkey|provider] [--since 24h|7d|30d] [--export FILE|-]
+  veyra crypto migrate`)
+}
+
+func newLogger(env string, w io.Writer) *slog.Logger {
+	if env == "dev" {
+		return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo}))
+}
+
+func runServe(ctx context.Context, cfg config.Config, st *store.Store, logOut io.Writer) error {
+	log := newLogger(cfg.Env, logOut)
+	srv := httpapi.New(httpapi.Options{
+		Store:       st,
+		Log:         log,
+		AdminToken:  cfg.AdminToken,
+		EgressURL:   cfg.EgressURL,
+		EgressKey:   cfg.EgressKey,
+		CBThreshold: cfg.CBThreshold,
+		CBCooldown:  cfg.CBCooldown,
+		RetryMax:    cfg.RetryMax,
+	})
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
+		// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("Veyra 启动", "listen", cfg.ListenAddr, "role", cfg.Role, "db", cfg.DBPath)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCtx.Done():
+		log.Info("收到退出信号，正在优雅停机...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			return fmt.Errorf("优雅停机失败: %w", err)
+		}
+		return <-errCh
+	}
+}
+
+func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("provider 需要子命令: add|list|enable|disable|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("provider add", flag.ContinueOnError)
+		name := fs.String("name", "", "provider 路由名")
+		kind := fs.String("kind", "openai-compat", "协议类型: openai-compat|anthropic|gemini|systemone")
+		baseURL := fs.String("base-url", "", "上游 Base URL")
+		apiKey := fs.String("api-key", "", "上游 API Key（也可通过 VEYRA_UPSTREAM_KEY 传入）")
+		region := fs.String("region", "domestic", "区域: domestic|overseas")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		*name = strings.TrimSpace(*name)
+		*baseURL = provider.TrimBaseURL(*baseURL)
+		if *apiKey == "" {
+			*apiKey = strings.TrimSpace(os.Getenv("VEYRA_UPSTREAM_KEY"))
+		}
+		if *name == "" || *baseURL == "" || *apiKey == "" {
+			return fmt.Errorf("--name、--base-url、--api-key（或 VEYRA_UPSTREAM_KEY）均必填")
+		}
+		switch *kind {
+		case "openai-compat", "anthropic", "gemini", "systemone":
+		default:
+			return fmt.Errorf("--kind 只接受 openai-compat|anthropic|gemini|systemone")
+		}
+		if *region != "domestic" && *region != "overseas" {
+			return fmt.Errorf("--region 只接受 domestic|overseas")
+		}
+		p, err := st.UpsertProvider(ctx, store.Provider{
+			Name: *name, Kind: *kind, BaseURL: *baseURL, APIKey: *apiKey, Region: *region, Enabled: true,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已登记 provider %s (%s, %s)\n", p.Name, p.Kind, p.Region)
+		return nil
+
+	case "list":
+		ps, err := st.ListProviders(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tKIND\tREGION\tENABLED\tBASE_URL")
+		for _, p := range ps {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", p.Name, p.Kind, p.Region, p.Enabled, p.BaseURL)
+		}
+		return tw.Flush()
+
+	case "enable", "disable":
+		name, err := parseTargetArg("provider "+args[0], "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra provider %s <name> 或 --name <name>", args[0])
+		}
+		return st.SetProviderEnabled(ctx, name, args[0] == "enable")
+
+	case "remove":
+		name, err := parseTargetArg("provider remove", "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra provider remove <name> 或 --name <name>")
+		}
+		return st.DeleteProvider(ctx, name)
+
+	default:
+		return fmt.Errorf("未知 provider 子命令 %q", args[0])
+	}
+}
+
+func runModel(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("model 需要子命令: add|list|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("model add", flag.ContinueOnError)
+		prov := fs.String("provider", "", "provider 名")
+		name := fs.String("name", "", "对外模型名")
+		upstream := fs.String("upstream", "", "上游模型名（默认同 --name）")
+		priceIn := fs.Float64("price-in", 0, "输入单价 USD/百万 token")
+		priceOut := fs.Float64("price-out", 0, "输出单价 USD/百万 token")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*prov) == "" || strings.TrimSpace(*name) == "" {
+			return fmt.Errorf("--provider 与 --name 必填")
+		}
+		m, err := st.UpsertModel(ctx, store.ModelInput{
+			Provider:      strings.TrimSpace(*prov),
+			Name:          strings.TrimSpace(*name),
+			UpstreamModel: strings.TrimSpace(*upstream),
+			PriceInNano:   store.USDPerMtokToNano(*priceIn),
+			PriceOutNano:  store.USDPerMtokToNano(*priceOut),
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已登记模型 %s/%s -> %s\n", m.ProviderName, m.Name, m.UpstreamModel)
+		return nil
+
+	case "list":
+		ms, err := st.ListModels(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "MODEL\tUPSTREAM\tPRICE_IN($/M)\tPRICE_OUT($/M)")
+		for _, m := range ms {
+			fmt.Fprintf(tw, "%s/%s\t%s\t%.4f\t%.4f\n",
+				m.ProviderName, m.Name, m.UpstreamModel,
+				store.NanoToUSD(m.PriceInNano*1e6), store.NanoToUSD(m.PriceOutNano*1e6))
+		}
+		return tw.Flush()
+
+	case "remove":
+		fs := flag.NewFlagSet("model remove", flag.ContinueOnError)
+		prov := fs.String("provider", "", "provider 名")
+		name := fs.String("name", "", "模型名")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*prov) == "" || strings.TrimSpace(*name) == "" {
+			return fmt.Errorf("--provider 与 --name 必填")
+		}
+		return st.DeleteModel(ctx, strings.TrimSpace(*prov), strings.TrimSpace(*name))
+
+	default:
+		return fmt.Errorf("未知 model 子命令 %q", args[0])
+	}
+}
+
+func runVKey(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("vkey 需要子命令: add|limit|list|enable|disable|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("vkey add", flag.ContinueOnError)
+		app := fs.String("app", "", "应用名")
+		budgetUSD := fs.Float64("budget-usd", 0, "周期预算上限（美元，0=不限）")
+		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
+		rpm := fs.Int("rpm", 0, "每分钟请求上限（0=不限）")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*app) == "" {
+			return fmt.Errorf("--app 必填")
+		}
+		if *budgetUSD < 0 || *rpm < 0 {
+			return fmt.Errorf("--budget-usd 与 --rpm 不能为负数")
+		}
+		period, err := store.NormalizeBudgetPeriod(*budgetPeriod)
+		if err != nil {
+			return err
+		}
+		key, v, err := st.CreateVKey(ctx, *app)
+		if err != nil {
+			return err
+		}
+		if *budgetUSD > 0 || *rpm > 0 || *budgetPeriod != "monthly" {
+			if err := st.UpdateVKeyLimits(ctx, v.AppName, store.USDToNano(*budgetUSD), period, *rpm); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(stdout, "app=%s\nvkey=%s\n（明文仅显示这一次，请妥善保存）\n", v.AppName, key)
+		return nil
+
+	case "limit":
+		fs := flag.NewFlagSet("vkey limit", flag.ContinueOnError)
+		app := fs.String("app", "", "应用名")
+		budgetUSD := fs.Float64("budget-usd", 0, "周期预算上限（美元，0=不限）")
+		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
+		rpm := fs.Int("rpm", 0, "每分钟请求上限（0=不限）")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*app) == "" {
+			return fmt.Errorf("--app 必填")
+		}
+		if err := st.UpdateVKeyLimits(ctx, *app, store.USDToNano(*budgetUSD), *budgetPeriod, *rpm); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已更新 %s 限额: budget=$%.4f (%s), rpm=%d\n", *app, *budgetUSD, *budgetPeriod, *rpm)
+		return nil
+
+	case "list":
+		vs, err := st.ListVKeys(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "APP\tPREFIX\tENABLED\tBUDGET($)\tPERIOD\tRPM")
+		for _, v := range vs {
+			fmt.Fprintf(tw, "%s\t%s\t%v\t%.4f\t%s\t%d\n",
+				v.AppName, v.KeyPrefix, v.Enabled, store.NanoToUSD(v.BudgetNano), v.BudgetPeriod, v.RPMLimit)
+		}
+		return tw.Flush()
+
+	case "enable", "disable":
+		app, err := parseTargetArg("vkey "+args[0], "app", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra vkey %s <app> 或 --app <app>", args[0])
+		}
+		return st.SetVKeyEnabled(ctx, app, args[0] == "enable")
+
+	case "remove":
+		app, err := parseTargetArg("vkey remove", "app", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra vkey remove <app> 或 --app <app>")
+		}
+		return st.DeleteVKey(ctx, app)
+
+	default:
+		return fmt.Errorf("未知 vkey 子命令 %q", args[0])
+	}
+}
+
+func parseTargetArg(cmdName, flagName string, args []string) (string, error) {
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	v := fs.String(flagName, "", "")
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if s := strings.TrimSpace(*v); s != "" {
+		return s, nil
+	}
+	if fs.NArg() > 0 {
+		if s := strings.TrimSpace(fs.Arg(0)); s != "" {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("缺少目标参数")
+}
+
+func runCrypto(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("crypto 需要子命令: migrate")
+	}
+	switch args[0] {
+	case "migrate":
+		migrated, skipped, err := st.MigrateProviderKeys(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "加密迁移完成: 新加密 %d 个，已加密跳过 %d 个\n", migrated, skipped)
+		return nil
+	default:
+		return fmt.Errorf("未知 crypto 子命令 %q", args[0])
+	}
+}
+
+func runUsage(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
+	by := fs.String("by", "vkey", "聚合维度: vkey|provider")
+	since := fs.String("since", "", "时间窗口，如 24h|7d|30d（空=全量）")
+	exportPath := fs.String("export", "", "导出明细 CSV 到指定文件（- 表示标准输出）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sinceMs, err := parseSinceMillis(*since)
+	if err != nil {
+		return err
+	}
+	if p := strings.TrimSpace(*exportPath); p != "" {
+		details, err := st.ListUsageEvents(ctx, sinceMs, 0)
+		if err != nil {
+			return err
+		}
+		if p == "-" {
+			return store.WriteUsageCSV(stdout, details)
+		}
+		f, err := os.Create(p)
+		if err != nil {
+			return fmt.Errorf("创建导出文件 %s: %w", p, err)
+		}
+		if err := store.WriteUsageCSV(f, details); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("关闭导出文件 %s: %w", p, err)
+		}
+		fmt.Fprintf(stdout, "已导出 %d 条用量明细至 %s\n", len(details), p)
+		return nil
+	}
+	var rows []store.UsageRow
+	switch *by {
+	case "vkey":
+		rows, err = st.UsageByVKey(ctx, sinceMs, 0)
+	case "provider":
+		rows, err = st.UsageByProvider(ctx, sinceMs, 0)
+	default:
+		return fmt.Errorf("--by 只接受 vkey|provider")
+	}
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "LABEL\tREQUESTS\tIN_TOK\tOUT_TOK\tERRORS\tAVG_MS\tCOST($)")
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%.6f\n",
+			r.Label, r.Requests, r.InputTokens, r.OutputTokens, r.ErrorCount, r.AvgDurationMs, store.NanoToUSD(r.CostNano))
+	}
+	return tw.Flush()
+}
+
+func parseSinceMillis(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
+	if n := len(s); n > 1 && (s[n-1] == 'd' || s[n-1] == 'D') {
+		days, err := strconv.Atoi(s[:n-1])
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("无效时间窗口 %q", s)
+		}
+		return time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli(), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("无效时间窗口 %q", s)
+	}
+	return time.Now().Add(-d).UnixMilli(), nil
+}

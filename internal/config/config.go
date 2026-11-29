@@ -8,7 +8,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Role 是本节点在双节点级联中的身份：
@@ -39,19 +41,52 @@ type Config struct {
 	// primary 上 overseas provider 的 base_url/api_key 是占位符，不参与转发。
 	EgressURL string
 	EgressKey string
+
+	// 上游容错配置：三态熔断器 + 首字节前瞬时网络错误重试。
+	CBThreshold int           // VEYRA_CB_THRESHOLD，默认 5（0 = 关闭熔断）
+	CBCooldown  time.Duration // VEYRA_CB_COOLDOWN，默认 30s
+	RetryMax    int           // VEYRA_RETRY_MAX，默认 1（范围 0-3）
+
+	// 上游 API Key 静态落盘加密密钥（可选；留空则保持明文兼容）。
+	CryptoKey string // VEYRA_CRYPTO_KEY
 }
 
 // LoadFromEnv 读取 VEYRA_* 环境变量。校验失败即启动失败——
 // "带错误配置也能跑"会把问题推迟到最难排查的运行期。
 func LoadFromEnv() (Config, error) {
 	cfg := Config{
-		Env:        envOr("VEYRA_ENV", "prod"),
-		ListenAddr: envOr("VEYRA_LISTEN", ":8080"),
-		DBPath:     envOr("VEYRA_DB", "veyra.db"),
-		AdminToken: strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
-		Role:       Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
-		EgressURL:  strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_EGRESS_URL")), "/"),
-		EgressKey:  strings.TrimSpace(os.Getenv("VEYRA_EGRESS_KEY")),
+		Env:         envOr("VEYRA_ENV", "prod"),
+		ListenAddr:  envOr("VEYRA_LISTEN", ":8080"),
+		DBPath:      envOr("VEYRA_DB", "veyra.db"),
+		AdminToken:  strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
+		Role:        Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
+		EgressURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_EGRESS_URL")), "/"),
+		EgressKey:   strings.TrimSpace(os.Getenv("VEYRA_EGRESS_KEY")),
+		CBThreshold: 5,
+		CBCooldown:  30 * time.Second,
+		RetryMax:    1,
+		CryptoKey:   strings.TrimSpace(os.Getenv("VEYRA_CRYPTO_KEY")),
+	}
+	if raw := strings.TrimSpace(os.Getenv("VEYRA_CB_THRESHOLD")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return Config{}, fmt.Errorf("VEYRA_CB_THRESHOLD 必须为 >= 0 的整数，当前 %q", raw)
+		}
+		cfg.CBThreshold = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("VEYRA_CB_COOLDOWN")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("VEYRA_CB_COOLDOWN 必须为正数时长（如 30s），当前 %q", raw)
+		}
+		cfg.CBCooldown = d
+	}
+	if raw := strings.TrimSpace(os.Getenv("VEYRA_RETRY_MAX")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 3 {
+			return Config{}, fmt.Errorf("VEYRA_RETRY_MAX 只允许 0-3，当前 %q", raw)
+		}
+		cfg.RetryMax = n
 	}
 	if cfg.Env != "dev" && cfg.Env != "prod" {
 		return Config{}, fmt.Errorf("VEYRA_ENV 只接受 dev|prod，当前 %q", cfg.Env)

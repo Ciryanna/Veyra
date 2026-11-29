@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/csv"
 	"fmt"
+	"io"
+	"strconv"
 	"time"
 )
 
@@ -123,4 +126,132 @@ func usageAggregate(ctx context.Context, q querier, selectHead string, since, un
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// VKeyCostSince 查询指定 vkey 自 since（Unix 毫秒，0 = 全量）以来的累计成本（nanoUSD）。
+// 命中 idx_usage_vkey_time 索引，供预算拦截热路径使用。
+func (s *Store) VKeyCostSince(ctx context.Context, vkeyID, since int64) (int64, error) {
+	var total int64
+	var err error
+	if since > 0 {
+		err = s.q.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(cost_nano), 0) FROM usage_events WHERE vkey_id = ? AND created_at >= ?`,
+			vkeyID, since,
+		).Scan(&total)
+	} else {
+		err = s.q.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(cost_nano), 0) FROM usage_events WHERE vkey_id = ?`,
+			vkeyID,
+		).Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("查 vkey 累计成本: %w", err)
+	}
+	return total, nil
+}
+
+// UsageDetail 是单条用量与审计明细（JOIN vkeys 与 providers），供 CSV 导出使用。
+type UsageDetail struct {
+	ID           int64
+	CreatedAt    int64 // Unix 毫秒
+	AppName      string
+	ProviderName string
+	Model        string
+	Endpoint     string
+	InputTokens  int64
+	OutputTokens int64
+	StatusCode   int
+	DurationMs   int64
+	CostNano     int64
+	ErrorMsg     string
+}
+
+// ListUsageEvents 查询时间窗口内的用量明细（since/until 为 Unix 毫秒，0 = 不限），
+// JOIN vkeys 与 providers，按 created_at DESC 返回。
+func (s *Store) ListUsageEvents(ctx context.Context, since, until int64) ([]UsageDetail, error) {
+	where, args := "", []any{}
+	if since > 0 {
+		where += " WHERE e.created_at >= ?"
+		args = append(args, since)
+	}
+	if until > 0 {
+		if where == "" {
+			where += " WHERE"
+		} else {
+			where += " AND"
+		}
+		where += " e.created_at < ?"
+		args = append(args, until)
+	}
+	rows, err := s.q.QueryContext(ctx, `
+		SELECT e.id, e.created_at, v.app_name, COALESCE(p.name, ''),
+			e.model, e.endpoint, e.input_tokens, e.output_tokens,
+			e.status_code, e.duration_ms, e.cost_nano, COALESCE(e.error_msg, '')
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN providers p ON p.id = e.provider_id`+where+`
+		ORDER BY e.created_at DESC, e.id DESC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("列 usage_events 明细: %w", err)
+	}
+	defer rows.Close()
+
+	var out []UsageDetail
+	for rows.Next() {
+		var d UsageDetail
+		if err := rows.Scan(
+			&d.ID, &d.CreatedAt, &d.AppName, &d.ProviderName,
+			&d.Model, &d.Endpoint, &d.InputTokens, &d.OutputTokens,
+			&d.StatusCode, &d.DurationMs, &d.CostNano, &d.ErrorMsg,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// FormatNanoUSD 将整数 nanoUSD 精确格式化为 9 位小数美元字符串，避免浮点精度丢失。
+func FormatNanoUSD(nano int64) string {
+	sign := ""
+	if nano < 0 {
+		sign = "-"
+		nano = -nano
+	}
+	return fmt.Sprintf("%s%d.%09d", sign, nano/1e9, nano%1e9)
+}
+
+// WriteUsageCSV 使用标准库 encoding/csv 输出审计明细 CSV。
+func WriteUsageCSV(w io.Writer, rows []UsageDetail) error {
+	cw := csv.NewWriter(w)
+	header := []string{
+		"timestamp_utc", "app_name", "provider", "model", "endpoint",
+		"input_tokens", "output_tokens", "status_code", "duration_ms", "cost_usd", "error_msg",
+	}
+	if err := cw.Write(header); err != nil {
+		return fmt.Errorf("写 CSV 表头: %w", err)
+	}
+	for _, r := range rows {
+		rec := []string{
+			time.UnixMilli(r.CreatedAt).UTC().Format("2006-01-02T15:04:05.000Z"),
+			r.AppName,
+			r.ProviderName,
+			r.Model,
+			r.Endpoint,
+			strconv.FormatInt(r.InputTokens, 10),
+			strconv.FormatInt(r.OutputTokens, 10),
+			strconv.Itoa(r.StatusCode),
+			strconv.FormatInt(r.DurationMs, 10),
+			FormatNanoUSD(r.CostNano),
+			r.ErrorMsg,
+		}
+		if err := cw.Write(rec); err != nil {
+			return fmt.Errorf("写 CSV 行: %w", err)
+		}
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		return fmt.Errorf("刷新 CSV: %w", err)
+	}
+	return nil
 }

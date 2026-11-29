@@ -24,9 +24,10 @@ type querier interface {
 }
 
 type Store struct {
-	db *sql.DB
-	q  querier
-	tx *sql.Tx
+	db     *sql.DB
+	q      querier
+	tx     *sql.Tx
+	cipher *keyCipher
 }
 
 // Open 打开（必要时创建）SQLite 文件并配置 WAL；不自动迁移，由调用方显式 Migrate。
@@ -40,6 +41,8 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 SQLite: %w", err)
 	}
+	// 单机 1C/1GB 场景显式限制为单连接，避免 WAL 模式下多连接并发写升级锁触发 SQLITE_BUSY。
+	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("连接 SQLite %s: %w", path, err)
@@ -74,7 +77,7 @@ func (s *Store) WithinTx(ctx context.Context, fn func(*Store) error) error {
 	if err != nil {
 		return fmt.Errorf("开启事务: %w", err)
 	}
-	inner := &Store{db: s.db, q: tx, tx: tx}
+	inner := &Store{db: s.db, q: tx, tx: tx, cipher: s.cipher}
 	if err := fn(inner); err != nil {
 		tx.Rollback()
 		return err

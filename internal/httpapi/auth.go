@@ -4,9 +4,12 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Ciryanna/Veyra/internal/store"
 )
+
+const touchLastUsedIntervalSec = 60
 
 type ctxKey int
 
@@ -50,12 +53,33 @@ func (s *Server) vkeyAuth(next http.HandlerFunc) http.HandlerFunc {
 			s.writeAPIError(w, http.StatusUnauthorized, "invalid_api_key", "虚拟 key 无效或已禁用")
 			return
 		}
-		// last_used_at 是统计字段，更新失败不影响转发（store 层注释同款约定）。
-		go func(id int64) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5e9)
-			defer cancel()
-			_ = s.st.TouchLastUsed(ctx, id)
-		}(v.ID)
+		// last_used_at 是统计字段，60 秒节流 + 异步更新，避免高频请求争抢 SQLite 写锁；
+		// 更新失败不影响转发（store 层注释同款约定）。
+		if s.shouldTouchLastUsed(v.ID, s.now().Unix()) {
+			go func(id int64) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = s.st.TouchLastUsed(ctx, id)
+			}(v.ID)
+		}
 		next(w, r.WithContext(context.WithValue(r.Context(), vkeyCtxKey, v)))
+	}
+}
+
+// shouldTouchLastUsed 判断指定 vkey 是否距离上次落盘已超过 60 秒。
+// 使用 sync.Map 的 CAS 保证高并发下同一窗口内至多放行一次写盘。
+func (s *Server) shouldTouchLastUsed(vkeyID, nowSec int64) bool {
+	for {
+		val, loaded := s.lastTouch.LoadOrStore(vkeyID, nowSec)
+		if !loaded {
+			return true
+		}
+		prev := val.(int64)
+		if nowSec-prev < touchLastUsedIntervalSec {
+			return false
+		}
+		if s.lastTouch.CompareAndSwap(vkeyID, prev, nowSec) {
+			return true
+		}
 	}
 }

@@ -51,8 +51,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	p, err := s.st.GetProviderByName(r.Context(), providerName)
 	if err != nil {
-		s.writeAPIError(w, http.StatusNotFound, "provider_not_found",
-			"未登记或已禁用的 provider: "+providerName)
+		s.writeProviderLookupError(w, http.StatusNotFound, "provider_not_found",
+			"未登记或已禁用的 provider: "+providerName, err)
 		return
 	}
 	ev.ProviderID = p.ID
@@ -85,11 +85,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.pc.Do(r.Context(), http.MethodPost, upURL, upKey, upBody)
+	resp, err := s.doUpstream(r.Context(), p.Name, http.MethodPost, upURL, upKey, upBody)
 	if err != nil {
-		ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-		s.recordUsage(r.Context(), ev)
-		s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 
@@ -107,10 +105,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				s.writeAPIError(w, http.StatusInternalServerError, "marshal", err.Error())
 				return
 			}
-			if resp, err = s.pc.Do(r.Context(), http.MethodPost, upURL, upKey, upBody); err != nil {
-				ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-				s.recordUsage(r.Context(), ev)
-				s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+			if resp, err = s.doUpstream(r.Context(), p.Name, http.MethodPost, upURL, upKey, upBody); err != nil {
+				s.writeUpstreamError(w, r, &ev, start, err)
 				return
 			}
 		} else {

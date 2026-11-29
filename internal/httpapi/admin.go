@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -51,8 +52,10 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/api/vkeys", wrap(s.adminListVKeys))
 	mux.HandleFunc("POST /admin/api/vkeys", wrap(s.adminCreateVKey))
 	mux.HandleFunc("PATCH /admin/api/vkeys/enabled", wrap(s.adminPatchVKey))
+	mux.HandleFunc("PATCH /admin/api/vkeys/limits", wrap(s.adminPatchVKeyLimits))
 	mux.HandleFunc("DELETE /admin/api/vkeys", wrap(s.adminDeleteVKey))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
+	mux.HandleFunc("GET /admin/api/usage/export", wrap(s.adminUsageExport))
 }
 
 // ---- stats ----
@@ -251,6 +254,8 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 	for i, v := range vs {
 		out[i] = map[string]any{
 			"app_name": v.AppName, "key_prefix": v.KeyPrefix, "enabled": v.Enabled,
+			"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
+			"rpm_limit":  v.RPMLimit,
 			"created_at": v.CreatedAt, "last_used_at": v.LastUsedAt,
 		}
 	}
@@ -259,11 +264,23 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminCreateVKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AppName string `json:"app_name"`
+		AppName      string  `json:"app_name"`
+		BudgetUSD    float64 `json:"budget_usd"`
+		BudgetPeriod string  `json:"budget_period"`
+		RPMLimit     int     `json:"rpm_limit"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
 		strings.TrimSpace(req.AppName) == "" {
 		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
+		return
+	}
+	if req.BudgetUSD < 0 || req.RPMLimit < 0 {
+		s.writeAPIError(w, 400, "invalid_limits", "budget_usd 与 rpm_limit 不能为负数")
+		return
+	}
+	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
+	if err != nil {
+		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
 		return
 	}
 	key, v, err := s.st.CreateVKey(r.Context(), req.AppName)
@@ -271,9 +288,49 @@ func (s *Server) adminCreateVKey(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 500, "create_vkey", err.Error())
 		return
 	}
+	if req.BudgetUSD > 0 || req.RPMLimit > 0 || strings.TrimSpace(req.BudgetPeriod) != "" {
+		budgetNano := store.USDToNano(req.BudgetUSD)
+		if err := s.st.UpdateVKeyLimits(r.Context(), v.AppName, budgetNano, period, req.RPMLimit); err != nil {
+			s.writeAPIError(w, 500, "update_vkey_limits", err.Error())
+			return
+		}
+		v.BudgetNano, v.BudgetPeriod, v.RPMLimit = budgetNano, period, req.RPMLimit
+	}
 	// 明文 key 只在这一刻返回一次，与 CLI 行为一致。
 	writeJSON(w, 201, map[string]any{
 		"app_name": v.AppName, "key": key, "key_prefix": v.KeyPrefix,
+		"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
+		"rpm_limit": v.RPMLimit,
+	})
+}
+
+func (s *Server) adminPatchVKeyLimits(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AppName      string  `json:"app_name"`
+		BudgetUSD    float64 `json:"budget_usd"`
+		BudgetPeriod string  `json:"budget_period"`
+		RPMLimit     int     `json:"rpm_limit"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.AppName) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
+		return
+	}
+	if req.BudgetUSD < 0 || req.RPMLimit < 0 {
+		s.writeAPIError(w, 400, "invalid_limits", "budget_usd 与 rpm_limit 不能为负数")
+		return
+	}
+	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
+	if err != nil {
+		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
+		return
+	}
+	if err := s.st.UpdateVKeyLimits(r.Context(), req.AppName, store.USDToNano(req.BudgetUSD), period, req.RPMLimit); err != nil {
+		s.writeAPIError(w, 404, "vkey_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "budget_usd": req.BudgetUSD, "budget_period": period, "rpm_limit": req.RPMLimit,
 	})
 }
 
@@ -340,6 +397,29 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminUsageExport(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != "csv" {
+		s.writeAPIError(w, http.StatusBadRequest, "invalid_format", "format 仅支持 csv")
+		return
+	}
+	since := sinceMillis(r.URL.Query().Get("since"))
+	rows, err := s.st.ListUsageEvents(r.Context(), since, 0)
+	if err != nil {
+		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
+		return
+	}
+	var buf bytes.Buffer
+	if err := store.WriteUsageCSV(&buf, rows); err != nil {
+		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="veyra-usage.csv"`)
+	w.WriteHeader(http.StatusOK)
+	w.Write(buf.Bytes())
 }
 
 // sinceMillis 解析 "24h"/"7d" 类窗口为起始毫秒；空或非法返回 0（全量）。
