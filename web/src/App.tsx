@@ -45,7 +45,6 @@ export default function App() {
   const [authErr, setAuthErr] = useState('')
   const [tab, setTab] = useState<Tab>('dashboard')
   const [dashboardTeam, setDashboardTeam] = useState('')
-  const [dashboardBy, setDashboardBy] = useState('team')
   const [fatal, setFatal] = useState('')
   const [toast, setToast] = useState('')
 
@@ -119,12 +118,6 @@ export default function App() {
 
   const onInspectTeamUsage = useCallback((teamName: string) => {
     setDashboardTeam(teamName)
-    setDashboardBy('vkey')
-    setTab('dashboard')
-  }, [])
-
-  const onInspectDimensionUsage = useCallback((dimKey: string) => {
-    setDashboardBy(`dim:${dimKey}`)
     setTab('dashboard')
   }, [])
 
@@ -340,8 +333,6 @@ export default function App() {
             <Dashboard
               teamFilter={dashboardTeam}
               onTeamFilterChange={setDashboardTeam}
-              by={dashboardBy}
-              onByChange={setDashboardBy}
               onError={onApiError}
               onNotify={onNotify}
             />
@@ -355,13 +346,7 @@ export default function App() {
           )}
           {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
           {tab === 'routes' && <Routes onError={onApiError} onNotify={onNotify} />}
-          {tab === 'dimensions' && (
-            <Dimensions
-              onError={onApiError}
-              onNotify={onNotify}
-              onInspectDimensionUsage={onInspectDimensionUsage}
-            />
-          )}
+          {tab === 'dimensions' && <Dimensions onError={onApiError} onNotify={onNotify} />}
         </main>
       </div>
 
