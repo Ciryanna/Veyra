@@ -64,16 +64,28 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /admin/api/vkeys/budgets", wrap(s.adminPatchVKeyBudgets))
 	mux.HandleFunc("PATCH /admin/api/vkeys/meta", wrap(s.adminPatchVKeyMeta))
 	mux.HandleFunc("DELETE /admin/api/vkeys", wrap(s.adminDeleteVKey))
+	mux.HandleFunc("GET /admin/api/dimensions", wrap(s.adminListDimensions))
+	mux.HandleFunc("PUT /admin/api/dimensions", wrap(s.adminPutDimension))
+	mux.HandleFunc("PATCH /admin/api/dimensions/enabled", wrap(s.adminPatchDimension))
+	mux.HandleFunc("DELETE /admin/api/dimensions", wrap(s.adminDeleteDimension))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
 	mux.HandleFunc("GET /admin/api/usage/export", wrap(s.adminUsageExport))
 }
 
 // ---- stats ----
 
+func usageFilterFromRequest(r *http.Request) store.UsageFilter {
+	q := r.URL.Query()
+	return store.UsageFilter{
+		Since:    sinceMillis(q.Get("since")),
+		Team:     strings.TrimSpace(q.Get("team")),
+		DimKey:   strings.TrimSpace(q.Get("dim_key")),
+		DimValue: strings.TrimSpace(q.Get("dim_value")),
+	}
+}
+
 func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) {
-	since := sinceMillis(r.URL.Query().Get("since"))
-	team := strings.TrimSpace(r.URL.Query().Get("team"))
-	st, err := s.st.StatsSinceFiltered(r.Context(), since, team)
+	st, err := s.st.StatsWithFilter(r.Context(), usageFilterFromRequest(r))
 	if err != nil {
 		s.writeAPIError(w, 500, "stats", err.Error())
 		return
@@ -710,28 +722,120 @@ func (s *Server) adminDeleteVKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// ---- dimensions ----
+
+func (s *Server) adminListDimensions(w http.ResponseWriter, r *http.Request) {
+	dims, err := s.st.ListDimensions(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "list_dimensions", err.Error())
+		return
+	}
+	out := make([]map[string]any, len(dims))
+	for i, d := range dims {
+		out[i] = map[string]any{
+			"id":          d.ID,
+			"key":         d.Key,
+			"label":       d.Label,
+			"description": d.Description,
+			"header_name": d.HeaderName(),
+			"enabled":     d.Enabled,
+			"created_at":  d.CreatedAt,
+			"updated_at":  d.UpdatedAt,
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminPutDimension(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key         string `json:"key"`
+		Label       string `json:"label"`
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_request", "请求体不是合法 JSON")
+		return
+	}
+	d, err := s.st.UpsertDimension(r.Context(), store.UsageDimension{
+		Key:         req.Key,
+		Label:       req.Label,
+		Description: req.Description,
+	})
+	if err != nil {
+		s.writeAPIError(w, 400, "upsert_dimension", err.Error())
+		return
+	}
+	s.invalidateDimensionCache()
+	writeJSON(w, 200, map[string]any{
+		"ok":          true,
+		"id":          d.ID,
+		"key":         d.Key,
+		"label":       d.Label,
+		"description": d.Description,
+		"header_name": d.HeaderName(),
+		"enabled":     d.Enabled,
+	})
+}
+
+func (s *Server) adminPatchDimension(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key     string `json:"key"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.Key) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 key 与 enabled")
+		return
+	}
+	if err := s.st.SetDimensionEnabled(r.Context(), req.Key, req.Enabled); err != nil {
+		s.writeAPIError(w, 404, "dimension_not_found", err.Error())
+		return
+	}
+	s.invalidateDimensionCache()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) adminDeleteDimension(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		s.writeAPIError(w, 400, "missing_key", "key 查询参数必填")
+		return
+	}
+	if err := s.st.DeleteDimension(r.Context(), key); err != nil {
+		s.writeAPIError(w, 404, "dimension_not_found", err.Error())
+		return
+	}
+	s.invalidateDimensionCache()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // ---- usage ----
 
 func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
-	by := r.URL.Query().Get("by")
+	by := strings.TrimSpace(r.URL.Query().Get("by"))
 	if by == "" {
 		by = "vkey"
 	}
-	if by != "vkey" && by != "provider" && by != "team" {
-		s.writeAPIError(w, 400, "invalid_by", "by 只接受 team、vkey 或 provider")
-		return
-	}
-	since := sinceMillis(r.URL.Query().Get("since"))
-	team := strings.TrimSpace(r.URL.Query().Get("team"))
+	f := usageFilterFromRequest(r)
 	var rows []store.UsageRow
 	var err error
-	switch by {
-	case "team":
-		rows, err = s.st.UsageByTeam(r.Context(), since, 0, team)
-	case "vkey":
-		rows, err = s.st.UsageByVKeyFiltered(r.Context(), since, 0, team)
+	switch {
+	case by == "team":
+		rows, err = s.st.UsageByTeamWithFilter(r.Context(), f)
+	case by == "vkey":
+		rows, err = s.st.UsageByVKeyWithFilter(r.Context(), f)
+	case by == "provider":
+		rows, err = s.st.UsageByProviderWithFilter(r.Context(), f)
+	case strings.HasPrefix(by, "dim:"):
+		dimKey := strings.TrimSpace(strings.TrimPrefix(by, "dim:"))
+		if dimKey == "" {
+			s.writeAPIError(w, 400, "invalid_by", "dim:<key> 缺少维度标识")
+			return
+		}
+		rows, err = s.st.UsageByDimension(r.Context(), dimKey, f)
 	default:
-		rows, err = s.st.UsageByProviderFiltered(r.Context(), since, 0, team)
+		s.writeAPIError(w, 400, "invalid_by", "by 只接受 team、vkey、provider 或 dim:<key>")
+		return
 	}
 	if err != nil {
 		s.writeAPIError(w, 500, "usage", err.Error())
@@ -755,15 +859,23 @@ func (s *Server) adminUsageExport(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, http.StatusBadRequest, "invalid_format", "format 仅支持 csv")
 		return
 	}
-	since := sinceMillis(r.URL.Query().Get("since"))
-	team := strings.TrimSpace(r.URL.Query().Get("team"))
-	rows, err := s.st.ListUsageEventsFiltered(r.Context(), since, 0, team)
+	f := usageFilterFromRequest(r)
+	rows, err := s.st.ListUsageEventsWithFilter(r.Context(), f)
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
 		return
 	}
+	dims, err := s.st.ListDimensions(r.Context())
+	if err != nil {
+		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
+		return
+	}
+	dimKeys := make([]string, 0, len(dims))
+	for _, d := range dims {
+		dimKeys = append(dimKeys, d.Key)
+	}
 	var buf bytes.Buffer
-	if err := store.WriteUsageCSV(&buf, rows); err != nil {
+	if err := store.WriteUsageCSVWithDimensions(&buf, rows, dimKeys); err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
 		return
 	}

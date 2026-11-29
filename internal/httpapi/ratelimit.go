@@ -1,16 +1,21 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
 	"github.com/Ciryanna/Veyra/internal/store"
 )
 
-// vkeyGovernance 在认证通过后对推理端点执行单 Key 四维预算（每日/每周/每月/累计）
-// 与团队共享预算拦截。所有未配置的维度（0）均零查询开销直接放行。
+// vkeyGovernance 在认证通过后对推理端点执行：
+// 1. 提取已登记的 X-Veyra-<key> 统计维度标签并剥离全部 X-Veyra-* 请求头；
+// 2. 单 Key 四维预算（每日/每周/每月/累计）与团队共享预算拦截。
 func (s *Server) vkeyGovernance(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if tags := s.extractAndStripDimensions(r); len(tags) > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), tagsCtxKey, tags))
+		}
 		vk := CurrentVKey(r.Context())
 		now := s.now()
 

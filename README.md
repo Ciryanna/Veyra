@@ -67,7 +67,9 @@ veyra team list|remove
 veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
 veyra vkey budget --app T/A [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
 veyra vkey list [--team T] | rotate|remove
-veyra usage [--by team|vkey|provider] [--team T] [--since 24h|7d|30d] [--export FILE|-]
+veyra dim add --key K [--label L] [--desc D]
+veyra dim list|enable|disable|remove
+veyra usage [--by team|vkey|provider|dim:K] [--team T] [--dim-key K --dim-value V] [--since 24h|7d|30d] [--export FILE|-]
 veyra crypto migrate
 ```
 
@@ -75,6 +77,7 @@ veyra crypto migrate
 - `--base-url`：与 OpenAI SDK 的 `base_url` 一致（通常含 `/v1`）；anthropic 填 `https://api.anthropic.com/v1`；gemini 填 `https://generativelanguage.googleapis.com/v1beta`
 - `--price-in/--price-out`：USD / 百万 token（如 `0.27`）。**非零即更新**，0/缺省保留原价
 - `vkey rotate <team/name>`：原地轮换凭证（旧 key 立即失效，保留团队归属、四维预算与历史账单）
+- `X-Veyra-<key>` 自定义统计维度：先用 `veyra dim add --key user --label 客户` 或控制台「登记维度」登记字段名，客户端在任意协议请求头附带 `X-Veyra-User: alice` 即可按维度聚合、下钻与导出 CSV；全部 `X-Veyra-*` 头在转发上游前自动剥离，不向上游泄露内部标识
 
 ## 环境变量
 

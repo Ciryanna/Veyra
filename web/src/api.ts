@@ -62,10 +62,18 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
 }
 
 // 导出 CSV：经 Authorization Header 拉取并触发本地下载，令牌绝不暴露在 URL。
-export async function downloadUsageCSV(since: string, team?: string): Promise<void> {
+export async function downloadUsageCSV(
+  since: string,
+  team?: string,
+  dim?: { key: string; value: string } | null,
+): Promise<void> {
   const qs = new URLSearchParams({ format: 'csv' })
   if (since) qs.set('since', since)
   if (team) qs.set('team', team)
+  if (dim && dim.key && dim.value) {
+    qs.set('dim_key', dim.key)
+    qs.set('dim_value', dim.value)
+  }
   const res = await fetch(`/admin/api/usage/export?${qs.toString()}`, {
     headers: { Authorization: `Bearer ${getToken()}` },
   })
@@ -78,7 +86,8 @@ export async function downloadUsageCSV(since: string, team?: string): Promise<vo
   const a = document.createElement('a')
   a.href = url
   const teamPart = team ? `-${team}` : ''
-  a.download = `veyra-usage${teamPart}${since ? `-${since}` : ''}.csv`
+  const dimPart = dim && dim.key && dim.value ? `-${dim.key}` : ''
+  a.download = `veyra-usage${teamPart}${dimPart}${since ? `-${since}` : ''}.csv`
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -248,4 +257,15 @@ export interface UsageRow {
   errors: number
   avg_duration_ms: number
   cost_usd: number
+}
+
+export interface DimensionRow {
+  id: number
+  key: string
+  label: string
+  description: string
+  header_name: string
+  enabled: boolean
+  created_at: number
+  updated_at: number
 }
