@@ -1,3 +1,11 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo/logo-horizontal-white.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="logo/logo-horizontal.svg" />
+    <img alt="Veyra" src="logo/logo-horizontal.svg" height="68" />
+  </picture>
+</p>
+
 # Veyra
 
 自用 BYOK LLM 网关：统一管理你的各家 API Key，一个入口服务你的全部应用。
