@@ -62,7 +62,8 @@ veyra model list|remove
 veyra vkey add --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
 veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
 veyra vkey list|enable|disable|remove
-veyra usage [--by vkey|provider] [--since 24h|7d|30d]
+veyra usage [--by vkey|provider] [--since 24h|7d|30d] [--export FILE|-]
+veyra crypto migrate
 ```
 
 - `--kind`：`openai-compat`（默认）｜`anthropic`｜`gemini`｜`systemone`
@@ -80,6 +81,10 @@ veyra usage [--by vkey|provider] [--since 24h|7d|30d]
 | `VEYRA_ADMIN_TOKEN` | 空 | 管理端令牌；**空 = 不注册管理路由**（纯转发面） |
 | `VEYRA_ROLE` | `standalone` | `primary`｜`egress`｜`standalone`，见下节 |
 | `VEYRA_EGRESS_URL` / `VEYRA_EGRESS_KEY` | 空 | primary 节点的出口地址与节点 vkey |
+| `VEYRA_CB_THRESHOLD` | `5` | 上游连续失败熔断阈值（仅计网络错误与 `502`/`503`/`504`；`0` 关闭熔断） |
+| `VEYRA_CB_COOLDOWN` | `30s` | 熔断冷却时长，到期进入半开放行单个探测请求 |
+| `VEYRA_RETRY_MAX` | `1` | 首字节前瞬时网络错误最大重试次数（`0`–`3`；已收到响应或进入 SSE 后绝不重试） |
+| `VEYRA_CRYPTO_KEY` | 空 | 可选上游 API Key 静态加密口令（AES-256-GCM，`enc:v1:`；留空保持明文兼容） |
 
 配置只走环境变量；providers/models/vkeys 等业务数据一律进 SQLite（CLI/UI 管理）。
 

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -10,6 +11,54 @@ import (
 	"github.com/Ciryanna/Veyra/internal/provider"
 	"github.com/Ciryanna/Veyra/internal/store"
 )
+
+// doUpstream / doUpstreamWithHeaders 统一封装所有协议 handler 对上游的转发：
+// 请求前做熔断判定，请求后按网络错误与 502/503/504 推进熔断状态机。
+func (s *Server) doUpstream(ctx context.Context, providerName, method, url, apiKey string, body []byte) (*http.Response, error) {
+	headers := map[string]string{}
+	if apiKey != "" {
+		headers["Authorization"] = "Bearer " + apiKey
+	}
+	return s.doUpstreamWithHeaders(ctx, providerName, method, url, headers, body)
+}
+
+func (s *Server) doUpstreamWithHeaders(ctx context.Context, providerName, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
+	if err := s.cb.Allow(providerName); err != nil {
+		return nil, err
+	}
+	resp, err := s.pc.DoWithHeaders(ctx, method, url, headers, body)
+	if err != nil {
+		s.cb.RecordResult(providerName, 0, err)
+		return nil, err
+	}
+	s.cb.RecordResult(providerName, resp.StatusCode, nil)
+	return resp, nil
+}
+
+// writeUpstreamError 统一处理熔断拒绝（503 provider_circuit_open）与上游网络不可达（502）。
+func (s *Server) writeUpstreamError(w http.ResponseWriter, r *http.Request, ev *store.UsageEvent, start time.Time, err error) {
+	ev.DurationMs = elapsedMs(start)
+	ev.ErrorMsg = err.Error()
+	if errors.Is(err, provider.ErrCircuitOpen) {
+		ev.StatusCode = http.StatusServiceUnavailable
+		s.recordUsage(r.Context(), *ev)
+		s.writeAPIError(w, http.StatusServiceUnavailable, "provider_circuit_open", err.Error())
+		return
+	}
+	ev.StatusCode = 0
+	s.recordUsage(r.Context(), *ev)
+	s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+}
+
+// writeProviderLookupError 区分 provider 未找到与加密密钥缺失/解密失败，
+// 避免把解密配置事故误报成 404 provider_not_found。
+func (s *Server) writeProviderLookupError(w http.ResponseWriter, notFoundStatus int, notFoundCode, notFoundMsg string, err error) {
+	if errors.Is(err, store.ErrCryptoKeyRequired) || errors.Is(err, store.ErrCryptoDecryptFailed) {
+		s.writeAPIError(w, http.StatusInternalServerError, "provider_key_decrypt_failed", err.Error())
+		return
+	}
+	s.writeAPIError(w, notFoundStatus, notFoundCode, notFoundMsg)
+}
 
 // passthroughJSON 非流式响应的透传公共路径（chat/messages/responses/gemini
 // 共用）：整读上游 body，extract 提 usage，记账，原样回写。

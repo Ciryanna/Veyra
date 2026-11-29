@@ -21,10 +21,36 @@ import (
 // ResponseHeaderTimeout 60s 容纳推理模型的长首字节；整体 Timeout 必须为 0——
 // SSE 长流的耗时由 idle 的 chunk 间隔决定，任何整体超时都会掐断正常会话。
 type Client struct {
-	hc *http.Client
+	hc           *http.Client
+	retryMax     int
+	retryBackoff time.Duration
+}
+
+// ClientOptions 配置上游客户端的首字节前瞬时重试策略。
+type ClientOptions struct {
+	RetryMax     int           // 0-3；仅在未收到响应头的连接/传输层错误时重试
+	RetryBackoff time.Duration // 重试基础退避；<=0 时默认 200ms
 }
 
 func NewClient() *Client {
+	return NewClientWithOptions(ClientOptions{
+		RetryMax:     1,
+		RetryBackoff: 200 * time.Millisecond,
+	})
+}
+
+func NewClientWithOptions(opts ClientOptions) *Client {
+	retryMax := opts.RetryMax
+	if retryMax < 0 {
+		retryMax = 0
+	}
+	if retryMax > 3 {
+		retryMax = 3
+	}
+	backoff := opts.RetryBackoff
+	if backoff <= 0 {
+		backoff = 200 * time.Millisecond
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          200,
@@ -32,10 +58,14 @@ func NewClient() *Client {
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
-	return &Client{hc: &http.Client{
-		Transport: tr,
-		Timeout:   0, // 整体超时必须为 0：SSE 长流靠 chunk 保活，见类型注释
-	}}
+	return &Client{
+		hc: &http.Client{
+			Transport: tr,
+			Timeout:   0, // 整体超时必须为 0：SSE 长流靠 chunk 保活，见类型注释
+		},
+		retryMax:     retryMax,
+		retryBackoff: backoff,
+	}
 }
 
 // TrimBaseURL 归一化存储格式：去尾斜杠。
@@ -88,24 +118,38 @@ func (c *Client) Do(ctx context.Context, method, url, apiKey string, body []byte
 // 引入原因：认证风格因上游而异——OpenAI 生态 Bearer、Anthropic 生态
 // x-api-key + anthropic-version、Gemini 生态 x-goog-api-key。
 // Content-Type 统一在此设置，调用方只管认证与协议头。
+//
+// 仅在连接/传输层出错（尚未收到上游响应头）且 ctx.Err() == nil 时执行短退避重试，
+// 绝不重试已返回 HTTP 响应或已进入 SSE 流式的请求，防止重复扣费。
 func (c *Client) DoWithHeaders(ctx context.Context, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
-	var rdr io.Reader
-	if body != nil {
-		rdr = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, url, rdr)
-	if err != nil {
-		return nil, fmt.Errorf("构造上游请求 %s: %w", url, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		if v != "" {
-			req.Header.Set(k, v)
+	for attempt := 0; ; attempt++ {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, rdr)
+		if err != nil {
+			return nil, fmt.Errorf("构造上游请求 %s: %w", url, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		resp, err := c.hc.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		if attempt >= c.retryMax || ctx.Err() != nil {
+			return nil, fmt.Errorf("请求上游 %s: %w", url, err)
+		}
+		timer := time.NewTimer(c.retryBackoff * time.Duration(attempt+1))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("请求上游 %s: %w", url, ctx.Err())
+		case <-timer.C:
 		}
 	}
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("请求上游 %s: %w", url, err)
-	}
-	return resp, nil
 }

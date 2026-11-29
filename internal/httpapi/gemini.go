@@ -49,8 +49,8 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 		p, err = s.st.GetGeminiProvider(r.Context())
 	}
 	if err != nil {
-		s.writeAPIError(w, http.StatusNotFound, "provider_not_found",
-			"未登记或已禁用的 gemini provider（veyra provider add --kind gemini）")
+		s.writeProviderLookupError(w, http.StatusNotFound, "provider_not_found",
+			"未登记或已禁用的 gemini provider（veyra provider add --kind gemini）", err)
 		return
 	}
 	if p.Kind != "gemini" {
@@ -85,11 +85,9 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 	}
 
 	headers := map[string]string{"x-goog-api-key": upKey}
-	resp, err := s.pc.DoWithHeaders(r.Context(), http.MethodPost, outURL, headers, body)
+	resp, err := s.doUpstreamWithHeaders(r.Context(), p.Name, http.MethodPost, outURL, headers, body)
 	if err != nil {
-		ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-		s.recordUsage(r.Context(), ev)
-		s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -165,8 +163,8 @@ func (s *Server) handleGeminiDecisions(w http.ResponseWriter, r *http.Request) {
 		p, err = s.st.GetGeminiProvider(r.Context())
 	}
 	if err != nil {
-		s.writeAPIError(w, http.StatusNotFound, "provider_not_found",
-			"未登记或已禁用的 gemini provider（veyra provider add --kind gemini）")
+		s.writeProviderLookupError(w, http.StatusNotFound, "provider_not_found",
+			"未登记或已禁用的 gemini provider（veyra provider add --kind gemini）", err)
 		return
 	}
 	if p.Kind != "gemini" {
@@ -205,11 +203,9 @@ func (s *Server) handleGeminiDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	headers := map[string]string{"x-goog-api-key": upKey}
-	resp, err := s.pc.DoWithHeaders(r.Context(), http.MethodPost, outURL, headers, body)
+	resp, err := s.doUpstreamWithHeaders(r.Context(), p.Name, http.MethodPost, outURL, headers, body)
 	if err != nil {
-		ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-		s.recordUsage(r.Context(), ev)
-		s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 	defer resp.Body.Close()

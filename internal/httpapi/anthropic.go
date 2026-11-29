@@ -40,8 +40,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	p, err := s.st.GetProviderByName(r.Context(), providerName)
 	if err != nil {
-		s.writeAPIError(w, http.StatusNotFound, "provider_not_found",
-			"未登记或已禁用的 provider: "+providerName)
+		s.writeProviderLookupError(w, http.StatusNotFound, "provider_not_found",
+			"未登记或已禁用的 provider: "+providerName, err)
 		return
 	}
 	// 协议形态与认证头强绑定：messages 端点只放行 anthropic kind，
@@ -88,11 +88,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := s.pc.DoWithHeaders(r.Context(), http.MethodPost, upURL, headers, upBody)
+	resp, err := s.doUpstreamWithHeaders(r.Context(), p.Name, http.MethodPost, upURL, headers, upBody)
 	if err != nil {
-		ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-		s.recordUsage(r.Context(), ev)
-		s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 	defer resp.Body.Close()

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,5 +57,37 @@ func TestCLIEndToEnd(t *testing.T) {
 	// usage (empty ok)
 	if !strings.Contains(exec("usage", "--by", "vkey", "--since", "24h"), "LABEL") {
 		t.Fatalf("usage 输出缺少表头")
+	}
+
+	// crypto migrate (idempotent)
+	t.Setenv("VEYRA_CRYPTO_KEY", "cli-test-secret")
+	m1 := exec("crypto", "migrate")
+	if !strings.Contains(m1, "新加密 1 个") {
+		t.Fatalf("首次 crypto migrate 输出异常: %s", m1)
+	}
+	m2 := exec("crypto", "migrate")
+	if !strings.Contains(m2, "新加密 0 个") || !strings.Contains(m2, "跳过 1 个") {
+		t.Fatalf("二次 crypto migrate 应幂等跳过: %s", m2)
+	}
+
+	// provider/vkey enable & disable support both positional and --name/--app
+	exec("provider", "disable", "--name", "gemini")
+	exec("provider", "enable", "gemini")
+	exec("vkey", "disable", "--app", "qa-bot")
+	exec("vkey", "enable", "qa-bot")
+
+	// usage --export to stdout (-) and file
+	csvStdout := exec("usage", "--export", "-", "--since", "30d")
+	recs, err := csv.NewReader(strings.NewReader(csvStdout)).ReadAll()
+	if err != nil || len(recs) != 1 || recs[0][0] != "timestamp_utc" {
+		t.Fatalf("usage --export - 输出异常: err=%v out=%q", err, csvStdout)
+	}
+	csvFile := filepath.Join(t.TempDir(), "usage.csv")
+	exportMsg := exec("usage", "--export", csvFile, "--since", "30d")
+	if !strings.Contains(exportMsg, csvFile) {
+		t.Fatalf("usage --export 文件输出异常: %s", exportMsg)
+	}
+	if b, err := os.ReadFile(csvFile); err != nil || !strings.Contains(string(b), "timestamp_utc,app_name") {
+		t.Fatalf("导出的 CSV 文件异常: err=%v content=%q", err, string(b))
 	}
 }

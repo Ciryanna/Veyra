@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -54,6 +55,7 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /admin/api/vkeys/limits", wrap(s.adminPatchVKeyLimits))
 	mux.HandleFunc("DELETE /admin/api/vkeys", wrap(s.adminDeleteVKey))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
+	mux.HandleFunc("GET /admin/api/usage/export", wrap(s.adminUsageExport))
 }
 
 // ---- stats ----
@@ -253,7 +255,7 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 		out[i] = map[string]any{
 			"app_name": v.AppName, "key_prefix": v.KeyPrefix, "enabled": v.Enabled,
 			"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
-			"rpm_limit": v.RPMLimit,
+			"rpm_limit":  v.RPMLimit,
 			"created_at": v.CreatedAt, "last_used_at": v.LastUsedAt,
 		}
 	}
@@ -395,6 +397,29 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminUsageExport(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != "csv" {
+		s.writeAPIError(w, http.StatusBadRequest, "invalid_format", "format 仅支持 csv")
+		return
+	}
+	since := sinceMillis(r.URL.Query().Get("since"))
+	rows, err := s.st.ListUsageEvents(r.Context(), since, 0)
+	if err != nil {
+		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
+		return
+	}
+	var buf bytes.Buffer
+	if err := store.WriteUsageCSV(&buf, rows); err != nil {
+		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="veyra-usage.csv"`)
+	w.WriteHeader(http.StatusOK)
+	w.Write(buf.Bytes())
 }
 
 // sinceMillis 解析 "24h"/"7d" 类窗口为起始毫秒；空或非法返回 0（全量）。

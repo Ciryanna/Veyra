@@ -35,8 +35,8 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 
 	p, err := s.st.GetSystemOneProvider(r.Context())
 	if err != nil {
-		s.writeAPIError(w, http.StatusServiceUnavailable, "systemone_not_configured",
-			"未配置 systemone 类型的 provider（veyra provider add --kind systemone）")
+		s.writeProviderLookupError(w, http.StatusServiceUnavailable, "systemone_not_configured",
+			"未配置 systemone 类型的 provider（veyra provider add --kind systemone）", err)
 		return
 	}
 	ev.ProviderID = p.ID
@@ -63,11 +63,9 @@ func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := s.pc.Do(r.Context(), http.MethodPost, upURL, upKey, body)
+	resp, err := s.doUpstream(r.Context(), p.Name, http.MethodPost, upURL, upKey, body)
 	if err != nil {
-		ev.StatusCode, ev.ErrorMsg, ev.DurationMs = 0, err.Error(), elapsedMs(start)
-		s.recordUsage(r.Context(), ev)
-		s.writeAPIError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 	defer resp.Body.Close()

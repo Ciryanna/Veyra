@@ -46,6 +46,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer st.Close()
+	if err := st.SetCryptoKey(cfg.CryptoKey); err != nil {
+		return err
+	}
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}
@@ -61,6 +64,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runVKey(ctx, st, args[1:], stdout)
 	case "usage":
 		return runUsage(ctx, st, args[1:], stdout)
+	case "crypto":
+		return runCrypto(ctx, st, args[1:], stdout)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("未知子命令 %q", args[0])
@@ -79,7 +84,8 @@ func printUsage(w io.Writer) {
   veyra vkey add --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
   veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
   veyra vkey list|enable|disable|remove
-  veyra usage [--by vkey|provider] [--since 24h|7d|30d]`)
+  veyra usage [--by vkey|provider] [--since 24h|7d|30d] [--export FILE|-]
+  veyra crypto migrate`)
 }
 
 func newLogger(env string, w io.Writer) *slog.Logger {
@@ -92,16 +98,23 @@ func newLogger(env string, w io.Writer) *slog.Logger {
 func runServe(ctx context.Context, cfg config.Config, st *store.Store, logOut io.Writer) error {
 	log := newLogger(cfg.Env, logOut)
 	srv := httpapi.New(httpapi.Options{
-		Store:      st,
-		Log:        log,
-		AdminToken: cfg.AdminToken,
-		EgressURL:  cfg.EgressURL,
-		EgressKey:  cfg.EgressKey,
+		Store:       st,
+		Log:         log,
+		AdminToken:  cfg.AdminToken,
+		EgressURL:   cfg.EgressURL,
+		EgressKey:   cfg.EgressKey,
+		CBThreshold: cfg.CBThreshold,
+		CBCooldown:  cfg.CBCooldown,
+		RetryMax:    cfg.RetryMax,
 	})
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
+		// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -184,16 +197,18 @@ func runProvider(ctx context.Context, st *store.Store, args []string, stdout io.
 		return tw.Flush()
 
 	case "enable", "disable":
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			return fmt.Errorf("用法: veyra provider %s <name>", args[0])
+		name, err := parseTargetArg("provider "+args[0], "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra provider %s <name> 或 --name <name>", args[0])
 		}
-		return st.SetProviderEnabled(ctx, strings.TrimSpace(args[1]), args[0] == "enable")
+		return st.SetProviderEnabled(ctx, name, args[0] == "enable")
 
 	case "remove":
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			return fmt.Errorf("用法: veyra provider remove <name>")
+		name, err := parseTargetArg("provider remove", "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra provider remove <name> 或 --name <name>")
 		}
-		return st.DeleteProvider(ctx, strings.TrimSpace(args[1]))
+		return st.DeleteProvider(ctx, name)
 
 	default:
 		return fmt.Errorf("未知 provider 子命令 %q", args[0])
@@ -330,19 +345,56 @@ func runVKey(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		return tw.Flush()
 
 	case "enable", "disable":
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			return fmt.Errorf("用法: veyra vkey %s <app>", args[0])
+		app, err := parseTargetArg("vkey "+args[0], "app", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra vkey %s <app> 或 --app <app>", args[0])
 		}
-		return st.SetVKeyEnabled(ctx, strings.TrimSpace(args[1]), args[0] == "enable")
+		return st.SetVKeyEnabled(ctx, app, args[0] == "enable")
 
 	case "remove":
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			return fmt.Errorf("用法: veyra vkey remove <app>")
+		app, err := parseTargetArg("vkey remove", "app", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra vkey remove <app> 或 --app <app>")
 		}
-		return st.DeleteVKey(ctx, strings.TrimSpace(args[1]))
+		return st.DeleteVKey(ctx, app)
 
 	default:
 		return fmt.Errorf("未知 vkey 子命令 %q", args[0])
+	}
+}
+
+func parseTargetArg(cmdName, flagName string, args []string) (string, error) {
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	v := fs.String(flagName, "", "")
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if s := strings.TrimSpace(*v); s != "" {
+		return s, nil
+	}
+	if fs.NArg() > 0 {
+		if s := strings.TrimSpace(fs.Arg(0)); s != "" {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("缺少目标参数")
+}
+
+func runCrypto(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("crypto 需要子命令: migrate")
+	}
+	switch args[0] {
+	case "migrate":
+		migrated, skipped, err := st.MigrateProviderKeys(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "加密迁移完成: 新加密 %d 个，已加密跳过 %d 个\n", migrated, skipped)
+		return nil
+	default:
+		return fmt.Errorf("未知 crypto 子命令 %q", args[0])
 	}
 }
 
@@ -350,12 +402,35 @@ func runUsage(ctx context.Context, st *store.Store, args []string, stdout io.Wri
 	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
 	by := fs.String("by", "vkey", "聚合维度: vkey|provider")
 	since := fs.String("since", "", "时间窗口，如 24h|7d|30d（空=全量）")
+	exportPath := fs.String("export", "", "导出明细 CSV 到指定文件（- 表示标准输出）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	sinceMs, err := parseSinceMillis(*since)
 	if err != nil {
 		return err
+	}
+	if p := strings.TrimSpace(*exportPath); p != "" {
+		details, err := st.ListUsageEvents(ctx, sinceMs, 0)
+		if err != nil {
+			return err
+		}
+		if p == "-" {
+			return store.WriteUsageCSV(stdout, details)
+		}
+		f, err := os.Create(p)
+		if err != nil {
+			return fmt.Errorf("创建导出文件 %s: %w", p, err)
+		}
+		if err := store.WriteUsageCSV(f, details); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("关闭导出文件 %s: %w", p, err)
+		}
+		fmt.Fprintf(stdout, "已导出 %d 条用量明细至 %s\n", len(details), p)
+		return nil
 	}
 	var rows []store.UsageRow
 	switch *by {

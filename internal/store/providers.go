@@ -32,7 +32,11 @@ func (s *Store) UpsertProvider(ctx context.Context, p Provider) (Provider, error
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
-	err := s.q.QueryRowContext(ctx, `
+	storedKey, err := s.encryptSecret(p.APIKey)
+	if err != nil {
+		return Provider{}, fmt.Errorf("加密 provider %s api_key: %w", p.Name, err)
+	}
+	err = s.q.QueryRowContext(ctx, `
 		INSERT INTO providers (name, kind, base_url, api_key, region, enabled, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
@@ -43,7 +47,7 @@ func (s *Store) UpsertProvider(ctx context.Context, p Provider) (Provider, error
 			enabled = 1,
 			updated_at = excluded.updated_at
 		RETURNING id, created_at, updated_at`,
-		p.Name, p.Kind, p.BaseURL, p.APIKey, p.Region, p.Enabled, p.CreatedAt, p.UpdatedAt,
+		p.Name, p.Kind, p.BaseURL, storedKey, p.Region, p.Enabled, p.CreatedAt, p.UpdatedAt,
 	).Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return Provider{}, fmt.Errorf("upsert provider %s: %w", p.Name, err)
@@ -64,6 +68,9 @@ func (s *Store) GetProviderByNameAny(ctx context.Context, name string) (Provider
 	if err != nil {
 		return Provider{}, fmt.Errorf("查 provider %s: %w", name, err)
 	}
+	if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {
+		return Provider{}, fmt.Errorf("解密 provider %s api_key: %w", name, err)
+	}
 	return p, nil
 }
 
@@ -80,6 +87,9 @@ func (s *Store) GetProviderByName(ctx context.Context, name string) (Provider, e
 	}
 	if err != nil {
 		return Provider{}, fmt.Errorf("查 provider %s: %w", name, err)
+	}
+	if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {
+		return Provider{}, fmt.Errorf("解密 provider %s api_key: %w", name, err)
 	}
 	return p, nil
 }
@@ -100,6 +110,9 @@ func (s *Store) GetGeminiProvider(ctx context.Context) (Provider, error) {
 	if err != nil {
 		return Provider{}, fmt.Errorf("查 gemini provider: %w", err)
 	}
+	if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {
+		return Provider{}, fmt.Errorf("解密 gemini provider %s api_key: %w", p.Name, err)
+	}
 	return p, nil
 }
 
@@ -118,6 +131,9 @@ func (s *Store) GetSystemOneProvider(ctx context.Context) (Provider, error) {
 	if err != nil {
 		return Provider{}, fmt.Errorf("查 systemone provider: %w", err)
 	}
+	if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {
+		return Provider{}, fmt.Errorf("解密 systemone provider %s api_key: %w", p.Name, err)
+	}
 	return p, nil
 }
 
@@ -135,6 +151,9 @@ func (s *Store) ListProviders(ctx context.Context) ([]Provider, error) {
 		var p Provider
 		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKey, &p.Region, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if p.APIKey, err = s.decryptSecret(p.APIKey); err != nil {
+			return nil, fmt.Errorf("解密 provider %s api_key: %w", p.Name, err)
 		}
 		out = append(out, p)
 	}

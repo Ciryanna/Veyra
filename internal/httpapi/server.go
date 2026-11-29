@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Ciryanna/Veyra/internal/provider"
 	"github.com/Ciryanna/Veyra/internal/store"
@@ -15,8 +17,11 @@ import (
 type Server struct {
 	st         *store.Store
 	pc         *provider.Client
+	cb         *provider.CircuitBreaker
 	log        *slog.Logger
 	limiter    *rpmLimiter
+	lastTouch  sync.Map // vkey.ID (int64) -> last touch Unix seconds (int64)
+	now        func() time.Time
 	adminToken string
 	egressURL  string // 非空 = primary 模式：overseas provider 改道至此
 	egressKey  string
@@ -26,19 +31,28 @@ type Server struct {
 // 网关退化为纯转发面（最小暴露面原则）。EgressURL/EgressKey 成对非空
 // 才启用级联改道（primary 节点）。
 type Options struct {
-	Store      *store.Store
-	Log        *slog.Logger
-	AdminToken string
-	EgressURL  string // 如 http://100.64.0.2:8080（不含 /v1）
-	EgressKey  string
+	Store        *store.Store
+	Log          *slog.Logger
+	AdminToken   string
+	EgressURL    string // 如 http://100.64.0.2:8080（不含 /v1）
+	EgressKey    string
+	CBThreshold  int           // 连续失败熔断阈值；0 = 关闭（环境变量默认 5）
+	CBCooldown   time.Duration // 熔断冷却时长；<=0 默认 30s
+	RetryMax     int           // 首字节前瞬时网络错误最大重试次数（0-3）
+	RetryBackoff time.Duration // 重试基础退避；<=0 默认 200ms
 }
 
 func New(opts Options) *Server {
 	return &Server{
-		st:         opts.Store,
-		pc:         provider.NewClient(),
+		st: opts.Store,
+		pc: provider.NewClientWithOptions(provider.ClientOptions{
+			RetryMax:     opts.RetryMax,
+			RetryBackoff: opts.RetryBackoff,
+		}),
+		cb:         provider.NewCircuitBreaker(opts.CBThreshold, opts.CBCooldown),
 		log:        opts.Log,
 		limiter:    newRPMLimiter(),
+		now:        time.Now,
 		adminToken: opts.AdminToken,
 		egressURL:  strings.TrimRight(opts.EgressURL, "/"),
 		egressKey:  opts.EgressKey,
