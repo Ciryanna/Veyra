@@ -49,10 +49,14 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/api/models", wrap(s.adminListModels))
 	mux.HandleFunc("PUT /admin/api/models", wrap(s.adminPutModel))
 	mux.HandleFunc("DELETE /admin/api/models", wrap(s.adminDeleteModel))
+	mux.HandleFunc("GET /admin/api/teams", wrap(s.adminListTeams))
+	mux.HandleFunc("PUT /admin/api/teams", wrap(s.adminPutTeam))
+	mux.HandleFunc("DELETE /admin/api/teams", wrap(s.adminDeleteTeam))
 	mux.HandleFunc("GET /admin/api/vkeys", wrap(s.adminListVKeys))
 	mux.HandleFunc("POST /admin/api/vkeys", wrap(s.adminCreateVKey))
 	mux.HandleFunc("PATCH /admin/api/vkeys/enabled", wrap(s.adminPatchVKey))
 	mux.HandleFunc("PATCH /admin/api/vkeys/limits", wrap(s.adminPatchVKeyLimits))
+	mux.HandleFunc("PATCH /admin/api/vkeys/meta", wrap(s.adminPatchVKeyMeta))
 	mux.HandleFunc("DELETE /admin/api/vkeys", wrap(s.adminDeleteVKey))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
 	mux.HandleFunc("GET /admin/api/usage/export", wrap(s.adminUsageExport))
@@ -61,7 +65,9 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 // ---- stats ----
 
 func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) {
-	st, err := s.st.StatsSince(r.Context(), sinceMillis(r.URL.Query().Get("since")))
+	since := sinceMillis(r.URL.Query().Get("since"))
+	team := strings.TrimSpace(r.URL.Query().Get("team"))
+	st, err := s.st.StatsSinceFiltered(r.Context(), since, team)
 	if err != nil {
 		s.writeAPIError(w, 500, "stats", err.Error())
 		return
@@ -242,10 +248,106 @@ func (s *Server) adminDeleteModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// ---- teams ----
+
+func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
+	teams, err := s.st.ListTeams(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "list_teams", err.Error())
+		return
+	}
+	out := make([]map[string]any, len(teams))
+	for i, t := range teams {
+		out[i] = map[string]any{
+			"id":               t.ID,
+			"name":             t.Name,
+			"description":      t.Description,
+			"budget_usd":       store.NanoToUSD(t.BudgetNano),
+			"budget_period":    t.BudgetPeriod,
+			"key_count":        t.KeyCount,
+			"active_key_count": t.ActiveKeyCount,
+			"spent_usd":        store.NanoToUSD(t.SpentNano),
+			"created_at":       t.CreatedAt,
+			"updated_at":       t.UpdatedAt,
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name         string  `json:"name"`
+		NewName      string  `json:"new_name"`
+		Description  string  `json:"description"`
+		BudgetUSD    float64 `json:"budget_usd"`
+		BudgetPeriod string  `json:"budget_period"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	req.NewName = strings.TrimSpace(req.NewName)
+	if req.Name == "" {
+		s.writeAPIError(w, 400, "missing_name", "name 必填")
+		return
+	}
+	if req.BudgetUSD < 0 {
+		s.writeAPIError(w, 400, "invalid_budget", "budget_usd 不能为负数")
+		return
+	}
+	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
+	if err != nil {
+		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
+		return
+	}
+	targetName := req.Name
+	if req.NewName != "" && req.NewName != req.Name {
+		renamed, err := s.st.RenameTeam(r.Context(), req.Name, req.NewName)
+		if err != nil {
+			s.writeAPIError(w, 400, "rename_team", err.Error())
+			return
+		}
+		targetName = renamed.Name
+	}
+	t, err := s.st.UpsertTeam(r.Context(), store.Team{
+		Name:         targetName,
+		Description:  req.Description,
+		BudgetNano:   store.USDToNano(req.BudgetUSD),
+		BudgetPeriod: period,
+	})
+	if err != nil {
+		s.writeAPIError(w, 400, "upsert_team", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"id":            t.ID,
+		"name":          t.Name,
+		"description":   t.Description,
+		"budget_usd":    store.NanoToUSD(t.BudgetNano),
+		"budget_period": t.BudgetPeriod,
+		"updated_at":    t.UpdatedAt,
+	})
+}
+
+func (s *Server) adminDeleteTeam(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		s.writeAPIError(w, 400, "missing_name", "name 查询参数必填")
+		return
+	}
+	if err := s.st.DeleteTeam(r.Context(), name); err != nil {
+		s.writeAPIError(w, 404, "team_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // ---- vkeys ----
 
 func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
-	vs, err := s.st.ListVKeys(r.Context())
+	teamFilter := strings.TrimSpace(r.URL.Query().Get("team"))
+	vs, err := s.st.ListVKeysByTeam(r.Context(), teamFilter)
 	if err != nil {
 		s.writeAPIError(w, 500, "list_vkeys", err.Error())
 		return
@@ -253,7 +355,8 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, len(vs))
 	for i, v := range vs {
 		out[i] = map[string]any{
-			"app_name": v.AppName, "key_prefix": v.KeyPrefix, "enabled": v.Enabled,
+			"app_name": v.AppName, "team_name": v.TeamName, "label": v.Label, "purpose": v.Purpose,
+			"key_prefix": v.KeyPrefix, "enabled": v.Enabled,
 			"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
 			"rpm_limit":  v.RPMLimit,
 			"created_at": v.CreatedAt, "last_used_at": v.LastUsedAt,
@@ -265,42 +368,74 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adminCreateVKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AppName      string  `json:"app_name"`
+		TeamName     string  `json:"team_name"`
+		Label        string  `json:"label"`
+		Purpose      string  `json:"purpose"`
 		BudgetUSD    float64 `json:"budget_usd"`
 		BudgetPeriod string  `json:"budget_period"`
 		RPMLimit     int     `json:"rpm_limit"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
-		strings.TrimSpace(req.AppName) == "" {
-		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_request", "请求体不是合法 JSON")
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = strings.TrimSpace(req.AppName)
+	}
+	if label == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 app_name 或 label")
 		return
 	}
 	if req.BudgetUSD < 0 || req.RPMLimit < 0 {
 		s.writeAPIError(w, 400, "invalid_limits", "budget_usd 与 rpm_limit 不能为负数")
 		return
 	}
-	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
-	if err != nil {
+	if _, err := store.NormalizeBudgetPeriod(req.BudgetPeriod); err != nil {
 		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
 		return
 	}
-	key, v, err := s.st.CreateVKey(r.Context(), req.AppName)
+	key, v, err := s.st.CreateVKeyWithOptions(r.Context(), store.CreateVKeyInput{
+		TeamName:     req.TeamName,
+		Label:        label,
+		Purpose:      req.Purpose,
+		BudgetNano:   store.USDToNano(req.BudgetUSD),
+		BudgetPeriod: req.BudgetPeriod,
+		RPMLimit:     req.RPMLimit,
+	})
 	if err != nil {
-		s.writeAPIError(w, 500, "create_vkey", err.Error())
+		s.writeAPIError(w, 400, "create_vkey", err.Error())
 		return
-	}
-	if req.BudgetUSD > 0 || req.RPMLimit > 0 || strings.TrimSpace(req.BudgetPeriod) != "" {
-		budgetNano := store.USDToNano(req.BudgetUSD)
-		if err := s.st.UpdateVKeyLimits(r.Context(), v.AppName, budgetNano, period, req.RPMLimit); err != nil {
-			s.writeAPIError(w, 500, "update_vkey_limits", err.Error())
-			return
-		}
-		v.BudgetNano, v.BudgetPeriod, v.RPMLimit = budgetNano, period, req.RPMLimit
 	}
 	// 明文 key 只在这一刻返回一次，与 CLI 行为一致。
 	writeJSON(w, 201, map[string]any{
-		"app_name": v.AppName, "key": key, "key_prefix": v.KeyPrefix,
+		"app_name": v.AppName, "team_name": v.TeamName, "label": v.Label, "purpose": v.Purpose,
+		"key": key, "key_prefix": v.KeyPrefix,
 		"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
 		"rpm_limit": v.RPMLimit,
+	})
+}
+
+func (s *Server) adminPatchVKeyMeta(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AppName  string `json:"app_name"`
+		TeamName string `json:"team_name"`
+		Label    string `json:"label"`
+		Purpose  string `json:"purpose"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.AppName) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
+		return
+	}
+	v, err := s.st.UpdateVKeyMeta(r.Context(), req.AppName, req.TeamName, req.Label, req.Purpose)
+	if err != nil {
+		s.writeAPIError(w, 400, "update_vkey_meta", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "app_name": v.AppName, "team_name": v.TeamName,
+		"label": v.Label, "purpose": v.Purpose,
 	})
 }
 
@@ -371,17 +506,21 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 	if by == "" {
 		by = "vkey"
 	}
-	if by != "vkey" && by != "provider" {
-		s.writeAPIError(w, 400, "invalid_by", "by 只接受 vkey 或 provider")
+	if by != "vkey" && by != "provider" && by != "team" {
+		s.writeAPIError(w, 400, "invalid_by", "by 只接受 team、vkey 或 provider")
 		return
 	}
 	since := sinceMillis(r.URL.Query().Get("since"))
+	team := strings.TrimSpace(r.URL.Query().Get("team"))
 	var rows []store.UsageRow
 	var err error
-	if by == "vkey" {
-		rows, err = s.st.UsageByVKey(r.Context(), since, 0)
-	} else {
-		rows, err = s.st.UsageByProvider(r.Context(), since, 0)
+	switch by {
+	case "team":
+		rows, err = s.st.UsageByTeam(r.Context(), since, 0, team)
+	case "vkey":
+		rows, err = s.st.UsageByVKeyFiltered(r.Context(), since, 0, team)
+	default:
+		rows, err = s.st.UsageByProviderFiltered(r.Context(), since, 0, team)
 	}
 	if err != nil {
 		s.writeAPIError(w, 500, "usage", err.Error())
@@ -406,7 +545,8 @@ func (s *Server) adminUsageExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since := sinceMillis(r.URL.Query().Get("since"))
-	rows, err := s.st.ListUsageEvents(r.Context(), since, 0)
+	team := strings.TrimSpace(r.URL.Query().Get("team"))
+	rows, err := s.st.ListUsageEventsFiltered(r.Context(), since, 0, team)
 	if err != nil {
 		s.writeAPIError(w, http.StatusInternalServerError, "usage_export", err.Error())
 		return

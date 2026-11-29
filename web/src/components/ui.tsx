@@ -113,7 +113,7 @@ export function Select({
   return (
     <select
       className={cn(
-        'e-select-arrow flex h-9 w-full appearance-none rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] pl-3 pr-8 text-[14px] text-[var(--e-text)] transition-colors duration-150',
+        'e-select-arrow block h-9 w-full appearance-none rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] pl-3 pr-8 text-[14px] text-[var(--e-text)] transition-colors duration-150',
         'hover:border-[var(--e-primary-ring)] focus:border-[var(--e-primary)] focus:outline-none',
         'disabled:cursor-not-allowed disabled:opacity-60',
         className,

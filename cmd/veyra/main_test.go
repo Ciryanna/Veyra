@@ -59,6 +59,25 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("usage 输出缺少表头")
 	}
 
+	// team add/list + team-scoped vkey add/list + usage --by team + team remove
+	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25"), "alpha") {
+		t.Fatalf("team add 输出异常")
+	}
+	if !strings.Contains(exec("team", "list"), "alpha") {
+		t.Fatalf("team list 未包含 alpha")
+	}
+	teamVK := exec("vkey", "add", "--team", "alpha", "--app", "prod", "--purpose", "生产", "--rpm", "120")
+	if !strings.Contains(teamVK, "app=alpha/prod") {
+		t.Fatalf("团队下 vkey add 应输出 app=alpha/prod: %s", teamVK)
+	}
+	if !strings.Contains(exec("vkey", "list", "--team", "alpha"), "alpha/prod") {
+		t.Fatalf("vkey list --team alpha 未包含 alpha/prod")
+	}
+	if !strings.Contains(exec("usage", "--by", "team"), "LABEL") {
+		t.Fatalf("usage --by team 输出缺少表头")
+	}
+	exec("team", "remove", "alpha")
+
 	// crypto migrate (idempotent)
 	t.Setenv("VEYRA_CRYPTO_KEY", "cli-test-secret")
 	m1 := exec("crypto", "migrate")

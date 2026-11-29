@@ -1,27 +1,49 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   api,
+  UNGROUPED_TEAM,
   type BudgetPeriod,
+  type TeamRow,
   type VKeyCreated,
   type VKeyRow,
 } from '../api'
-import { IconCheck, IconCopy, IconPlus, IconSearch, IconSliders } from '../components/icons'
+import {
+  IconChart,
+  IconCheck,
+  IconCopy,
+  IconKey,
+  IconPlus,
+  IconSearch,
+  IconSliders,
+  IconTag,
+} from '../components/icons'
 import {
   Alert,
   Badge,
   Button,
+  Card,
   Dialog,
   EmptyState,
   Field,
   Input,
   Select,
+  type BadgeTone,
 } from '../components/ui'
-import { fmtTime, fmtUSD } from '../lib/utils'
+import { cn, fmtTime, fmtUSD } from '../lib/utils'
 
 const PERIOD_LABELS: Record<BudgetPeriod, string> = {
   monthly: '每月',
   daily: '每日',
   total: '累计',
+}
+
+const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+
+function purposeTone(purpose: string): BadgeTone {
+  const p = purpose.toLowerCase()
+  if (p.includes('生产') || p === 'prod' || p === 'production') return 'primary'
+  if (p.includes('测试') || p.includes('预发') || p === 'test' || p === 'staging') return 'accent'
+  return 'outline'
 }
 
 function parseNonNegNumber(s: string): number | null {
@@ -41,37 +63,65 @@ function parseNonNegInt(s: string): number | null {
 export default function VKeys({
   onError,
   onNotify,
+  onInspectTeamUsage,
 }: {
   onError: (e: unknown) => void
   onNotify: (msg: string) => void
+  onInspectTeamUsage: (teamName: string) => void
 }) {
+  const [teams, setTeams] = useState<TeamRow[]>([])
   const [rows, setRows] = useState<VKeyRow[]>([])
+  const [selectedTeam, setSelectedTeam] = useState('') // "" = 全部, UNGROUPED_TEAM = 未分组, or team name
   const [query, setQuery] = useState('')
   const [created, setCreated] = useState<VKeyCreated | null>(null)
   const [copied, setCopied] = useState(false)
+  const [busy, setBusy] = useState(false)
 
-  // 签发弹窗状态
+  // 新建 / 编辑团队弹窗
+  const [teamModalOpen, setTeamModalOpen] = useState(false)
+  const [editingTeam, setEditingTeam] = useState<TeamRow | null>(null)
+  const [teamName, setTeamName] = useState('')
+  const [teamDesc, setTeamDesc] = useState('')
+  const [teamBudget, setTeamBudget] = useState('')
+  const [teamPeriod, setTeamPeriod] = useState<BudgetPeriod>('monthly')
+  const [teamErr, setTeamErr] = useState('')
+  const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
+
+  // 签发虚拟 Key 弹窗
   const [createOpen, setCreateOpen] = useState(false)
-  const [app, setApp] = useState('')
+  const [vkTeam, setVkTeam] = useState('')
+  const [vkLabel, setVkLabel] = useState('')
+  const [vkPurpose, setVkPurpose] = useState('生产')
   const [budgetStr, setBudgetStr] = useState('')
   const [period, setPeriod] = useState<BudgetPeriod>('monthly')
   const [rpmStr, setRpmStr] = useState('')
   const [createErr, setCreateErr] = useState('')
-  const [busy, setBusy] = useState(false)
 
-  // 编辑限额弹窗状态
+  // 编辑限额弹窗
   const [limitTarget, setLimitTarget] = useState<VKeyRow | null>(null)
   const [editBudget, setEditBudget] = useState('')
   const [editPeriod, setEditPeriod] = useState<BudgetPeriod>('monthly')
   const [editRpm, setEditRpm] = useState('')
   const [limitErr, setLimitErr] = useState('')
 
-  // 删除确认状态
-  const [confirmDel, setConfirmDel] = useState<VKeyRow | null>(null)
+  // 调整归属与用途弹窗
+  const [metaTarget, setMetaTarget] = useState<VKeyRow | null>(null)
+  const [metaTeam, setMetaTeam] = useState('')
+  const [metaLabel, setMetaLabel] = useState('')
+  const [metaPurpose, setMetaPurpose] = useState('')
+  const [metaErr, setMetaErr] = useState('')
+
+  // 删除 Key 确认
+  const [confirmDelKey, setConfirmDelKey] = useState<VKeyRow | null>(null)
 
   const load = useCallback(async () => {
     try {
-      setRows(await api<VKeyRow[]>('GET', '/admin/api/vkeys'))
+      const [ts, vs] = await Promise.all([
+        api<TeamRow[]>('GET', '/admin/api/teams'),
+        api<VKeyRow[]>('GET', '/admin/api/vkeys'),
+      ])
+      setTeams(ts)
+      setRows(vs)
     } catch (e) {
       onError(e)
     }
@@ -81,18 +131,111 @@ export default function VKeys({
     load()
   }, [load])
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return rows
-    return rows.filter(
-      (v) =>
-        v.app_name.toLowerCase().includes(q) ||
-        v.key_prefix.toLowerCase().includes(q),
-    )
-  }, [rows, query])
+  const ungroupedCount = useMemo(() => rows.filter((v) => !v.team_name).length, [rows])
 
-  function openCreate() {
-    setApp('')
+  const filteredKeys = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return rows.filter((v) => {
+      if (selectedTeam === UNGROUPED_TEAM && v.team_name) return false
+      if (selectedTeam && selectedTeam !== UNGROUPED_TEAM && v.team_name !== selectedTeam) {
+        return false
+      }
+      if (
+        q &&
+        !v.app_name.toLowerCase().includes(q) &&
+        !v.label.toLowerCase().includes(q) &&
+        !v.purpose.toLowerCase().includes(q) &&
+        !v.team_name.toLowerCase().includes(q) &&
+        !v.key_prefix.toLowerCase().includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+  }, [rows, selectedTeam, query])
+
+  // ---- 团队操作 ----
+
+  function openCreateTeam() {
+    setEditingTeam(null)
+    setTeamName('')
+    setTeamDesc('')
+    setTeamBudget('')
+    setTeamPeriod('monthly')
+    setTeamErr('')
+    setTeamModalOpen(true)
+  }
+
+  function openEditTeam(t: TeamRow) {
+    setEditingTeam(t)
+    setTeamName(t.name)
+    setTeamDesc(t.description)
+    setTeamBudget(t.budget_usd > 0 ? String(t.budget_usd) : '')
+    setTeamPeriod(t.budget_period || 'monthly')
+    setTeamErr('')
+    setTeamModalOpen(true)
+  }
+
+  async function submitTeam() {
+    setTeamErr('')
+    const trimmed = teamName.trim()
+    if (!trimmed) {
+      setTeamErr('团队名称必填')
+      return
+    }
+    const b = parseNonNegNumber(teamBudget)
+    if (b === null) {
+      setTeamErr('共享预算需为非负数字（美元）')
+      return
+    }
+    setBusy(true)
+    try {
+      await api('PUT', '/admin/api/teams', {
+        name: editingTeam ? editingTeam.name : trimmed,
+        new_name: editingTeam && editingTeam.name !== trimmed ? trimmed : '',
+        description: teamDesc.trim(),
+        budget_usd: b,
+        budget_period: teamPeriod,
+      })
+      if (editingTeam && selectedTeam === editingTeam.name) {
+        setSelectedTeam(trimmed)
+      }
+      setTeamModalOpen(false)
+      onNotify(editingTeam ? `已更新团队 ${trimmed}` : `已创建团队 ${trimmed}`)
+      await load()
+    } catch (e) {
+      setTeamErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function confirmRemoveTeam() {
+    if (!confirmDelTeam) return
+    const target = confirmDelTeam
+    setConfirmDelTeam(null)
+    try {
+      await api('DELETE', `/admin/api/teams?name=${encodeURIComponent(target.name)}`)
+      if (selectedTeam === target.name) setSelectedTeam('')
+      onNotify(`已删除团队 ${target.name}（原有 Key 已转入未分组）`)
+      await load()
+    } catch (e) {
+      onError(e)
+    }
+  }
+
+  // ---- 虚拟 Key 操作 ----
+
+  function openCreateKey(presetTeam?: string) {
+    const initialTeam =
+      presetTeam !== undefined
+        ? presetTeam
+        : selectedTeam && selectedTeam !== UNGROUPED_TEAM
+          ? selectedTeam
+          : ''
+    setVkTeam(initialTeam)
+    setVkLabel('')
+    setVkPurpose('生产')
     setBudgetStr('')
     setPeriod('monthly')
     setRpmStr('')
@@ -100,10 +243,10 @@ export default function VKeys({
     setCreateOpen(true)
   }
 
-  async function submitCreate() {
+  async function submitCreateKey() {
     setCreateErr('')
-    if (!app.trim()) {
-      setCreateErr('应用名必填')
+    if (!vkLabel.trim()) {
+      setCreateErr('Key 名称必填（如 prod、test 或应用名）')
       return
     }
     const b = parseNonNegNumber(budgetStr)
@@ -119,7 +262,9 @@ export default function VKeys({
     setBusy(true)
     try {
       const c = await api<VKeyCreated>('POST', '/admin/api/vkeys', {
-        app_name: app.trim(),
+        team_name: vkTeam,
+        label: vkLabel.trim(),
+        purpose: vkPurpose.trim(),
         budget_usd: b,
         budget_period: period,
         rpm_limit: r,
@@ -127,7 +272,7 @@ export default function VKeys({
       setCreated(c)
       setCopied(false)
       setCreateOpen(false)
-      onNotify(`已为 ${c.app_name} 签发虚拟 Key`)
+      onNotify(`已签发虚拟 Key：${c.app_name}`)
       await load()
     } catch (e) {
       setCreateErr(e instanceof Error ? e.message : String(e))
@@ -149,12 +294,8 @@ export default function VKeys({
     setLimitErr('')
     const b = parseNonNegNumber(editBudget)
     const r = parseNonNegInt(editRpm)
-    if (b === null) {
-      setLimitErr('预算上限需为非负数字（0 或留空表示不限）')
-      return
-    }
-    if (r === null) {
-      setLimitErr('RPM 限流需为非负整数（0 或留空表示不限）')
+    if (b === null || r === null) {
+      setLimitErr('预算与 RPM 均需为非负数（0 或留空表示不限）')
       return
     }
     setBusy(true)
@@ -175,7 +316,40 @@ export default function VKeys({
     }
   }
 
-  async function toggle(v: VKeyRow) {
+  function openMetaEdit(v: VKeyRow) {
+    setMetaTarget(v)
+    setMetaTeam(v.team_name || '')
+    setMetaLabel(v.label || v.app_name)
+    setMetaPurpose(v.purpose || '')
+    setMetaErr('')
+  }
+
+  async function submitMeta() {
+    if (!metaTarget) return
+    setMetaErr('')
+    if (!metaLabel.trim()) {
+      setMetaErr('Key 名称不能为空')
+      return
+    }
+    setBusy(true)
+    try {
+      await api('PATCH', '/admin/api/vkeys/meta', {
+        app_name: metaTarget.app_name,
+        team_name: metaTeam,
+        label: metaLabel.trim(),
+        purpose: metaPurpose.trim(),
+      })
+      onNotify(`已更新 ${metaTarget.app_name} 的团队归属与用途`)
+      setMetaTarget(null)
+      await load()
+    } catch (e) {
+      setMetaErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggleKey(v: VKeyRow) {
     try {
       await api('PATCH', '/admin/api/vkeys/enabled', { app_name: v.app_name, enabled: !v.enabled })
       onNotify(`${v.app_name} 已${v.enabled ? '禁用' : '启用'}`)
@@ -185,13 +359,13 @@ export default function VKeys({
     }
   }
 
-  async function confirmRemove() {
-    if (!confirmDel) return
-    const target = confirmDel
-    setConfirmDel(null)
+  async function confirmRemoveKey() {
+    if (!confirmDelKey) return
+    const target = confirmDelKey
+    setConfirmDelKey(null)
     try {
       await api('DELETE', `/admin/api/vkeys?app=${encodeURIComponent(target.app_name)}`)
-      onNotify(`已删除应用 ${target.app_name} 的虚拟 Key`)
+      onNotify(`已删除虚拟 Key ${target.app_name}`)
       await load()
     } catch (e) {
       onError(e)
@@ -210,31 +384,39 @@ export default function VKeys({
   }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-6">
+      {/* 页头：仅一个实心紫按钮（签发虚拟 Key），新建团队用描边按钮 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-[22px] font-semibold leading-tight text-[var(--e-text)]">
-              虚拟 Key
+              团队与 Key
             </h1>
-            <Badge tone="primary">{rows.length}</Badge>
+            <Badge tone="primary">{teams.length} 团队</Badge>
+            <Badge tone="outline">{rows.length} Key</Badge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            按应用隔离凭证、设置周期预算与 RPM 限流；数据库仅存 SHA-256 哈希
+            按应用/团队分组管理多把细分用途的虚拟 Key（如生产、测试、开发），支持团队共享总预算与单 Key 限流
           </p>
         </div>
 
-        <Button onClick={openCreate}>
-          <IconPlus size={16} />
-          <span>签发虚拟 Key</span>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" onClick={openCreateTeam}>
+            <IconPlus size={15} />
+            <span>新建团队</span>
+          </Button>
+          <Button onClick={() => openCreateKey()}>
+            <IconKey size={15} />
+            <span>签发虚拟 Key</span>
+          </Button>
+        </div>
       </div>
 
       {/* 一次性明文 Key 展示条 */}
       {created && (
         <Alert
           tone="success"
-          title={`已为 "${created.app_name}" 签发新 Key —— 明文仅显示这一次`}
+          title={`已签发 "${created.app_name}"${created.purpose ? `（${created.purpose}）` : ''} —— 明文仅显示这一次`}
         >
           <div className="mt-2 flex flex-col gap-3">
             <code className="block break-all rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 font-mono text-[13px] text-[var(--e-text)]">
@@ -253,144 +435,434 @@ export default function VKeys({
         </Alert>
       )}
 
-      {rows.length > 0 && (
-        <div className="relative w-full max-w-xs">
-          <IconSearch
-            size={15}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--e-muted)]"
-          />
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索应用名或前缀…"
-            className="pl-9"
-          />
+      {/* 团队卡片区 */}
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-[16px] font-semibold text-[var(--e-text)]">团队分组</h2>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedTeam('')}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors duration-150',
+                selectedTeam === ''
+                  ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                  : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+              )}
+            >
+              <span>全部 Key</span>
+              <span className="font-mono text-[11px] opacity-80">{rows.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTeam(UNGROUPED_TEAM)}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors duration-150',
+                selectedTeam === UNGROUPED_TEAM
+                  ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                  : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+              )}
+            >
+              <span>未分组</span>
+              <span className="font-mono text-[11px] opacity-80">{ungroupedCount}</span>
+            </button>
+          </div>
         </div>
-      )}
 
-      {rows.length === 0 ? (
-        <EmptyState
-          title="尚未签发任何虚拟 Key"
-          description="为每个调用网关的应用签发独立虚拟 Key，方便按应用统计用量、控制周期预算与每分钟速率。"
-          action={
-            <Button onClick={openCreate}>
-              <IconPlus size={16} />
-              <span>签发第一个虚拟 Key</span>
+        {teams.length === 0 ? (
+          <Card className="flex flex-wrap items-center justify-between gap-3 border-dashed px-5 py-4">
+            <div>
+              <p className="text-[14px] font-medium text-[var(--e-text)]">暂无团队分组</p>
+              <p className="text-[13px] text-[var(--e-muted)]">
+                创建团队后可在同一团队下按用途（生产 / 测试 / 开发）签发多把 Key，并共享周期总预算与按团队统计用量。
+              </p>
+            </div>
+            <Button variant="outline" size="sm" onClick={openCreateTeam}>
+              <IconPlus size={14} />
+              <span>创建第一个团队</span>
             </Button>
-          }
-        />
-      ) : (
-        <div className="e-table-wrap">
-          <table className="e-table">
-            <thead>
-              <tr>
-                <th>应用名</th>
-                <th>Key 前缀</th>
-                <th>状态</th>
-                <th>预算上限</th>
-                <th>速率上限</th>
-                <th>最后使用</th>
-                <th className="num">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
-                    没有匹配的虚拟 Key
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((v) => (
-                  <tr key={v.app_name}>
-                    <td className="font-medium text-[var(--e-text)]">{v.app_name}</td>
-                    <td className="font-mono text-[12px] text-[var(--e-muted)]">
-                      {v.key_prefix}…
-                    </td>
-                    <td>
-                      <Badge tone={v.enabled ? 'success' : 'warning'}>
-                        {v.enabled ? '启用' : '禁用'}
-                      </Badge>
-                    </td>
-                    <td className="font-mono text-[13px]">
-                      {v.budget_usd > 0 ? (
-                        <span className="text-[var(--e-text)]">
-                          {fmtUSD(v.budget_usd)}{' '}
-                          <span className="text-[12px] text-[var(--e-muted)]">
-                            / {PERIOD_LABELS[v.budget_period] ?? v.budget_period}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-[var(--e-muted)]">不限</span>
-                      )}
-                    </td>
-                    <td className="font-mono text-[13px]">
-                      {v.rpm_limit > 0 ? (
-                        <Badge tone="accent">{v.rpm_limit} RPM</Badge>
-                      ) : (
-                        <span className="text-[var(--e-muted)]">不限</span>
-                      )}
-                    </td>
-                    <td className="text-[13px] text-[var(--e-muted)]">
-                      {fmtTime(v.last_used_at)}
-                    </td>
-                    <td className="num">
-                      <div className="inline-flex items-center gap-1">
-                        <Button size="sm" variant="ghost" onClick={() => openLimitEdit(v)}>
-                          <IconSliders size={14} />
-                          <span>限额</span>
-                        </Button>
-                        <Button size="sm" variant="ghost" onClick={() => toggle(v)}>
-                          {v.enabled ? '禁用' : '启用'}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-[var(--e-danger)]"
-                          onClick={() => setConfirmDel(v)}
-                        >
-                          删除
-                        </Button>
+          </Card>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {teams.map((t) => {
+              const active = selectedTeam === t.name
+              const hasBudget = t.budget_usd > 0
+              const pct = hasBudget ? Math.min((t.spent_usd / t.budget_usd) * 100, 100) : 0
+              const barColor =
+                pct >= 100
+                  ? 'var(--e-danger)'
+                  : pct >= 80
+                    ? 'var(--e-warning)'
+                    : 'var(--e-primary)'
+
+              return (
+                <Card
+                  key={t.name}
+                  className={cn(
+                    'flex flex-col justify-between gap-3 p-4 transition-colors duration-150',
+                    active
+                      ? 'border-[var(--e-primary)] bg-[var(--e-primary-soft)]'
+                      : 'hover:border-[var(--e-primary-ring)]',
+                  )}
+                >
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedTeam(active ? '' : t.name)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setSelectedTeam(active ? '' : t.name)
+                      }
+                    }}
+                    className="cursor-pointer text-left"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h3 className="truncate text-[16px] font-semibold text-[var(--e-text)]">
+                          {t.name}
+                        </h3>
+                        <p className="mt-0.5 truncate text-[12px] text-[var(--e-muted)]">
+                          {t.description || '点击筛选该团队下的虚拟 Key'}
+                        </p>
                       </div>
+                      <Badge tone={active ? 'primary' : 'outline'}>
+                        {t.active_key_count}/{t.key_count} Key
+                      </Badge>
+                    </div>
+
+                    <div className="mt-3">
+                      <div className="flex items-center justify-between text-[12px]">
+                        <span className="text-[var(--e-muted)]">
+                          {PERIOD_LABELS[t.budget_period] ?? t.budget_period}共享预算
+                        </span>
+                        <span className="font-mono text-[var(--e-text)]">
+                          {hasBudget
+                            ? `${t.spent_usd > 0 ? fmtUSD(t.spent_usd) : '$0'} / ${fmtUSD(t.budget_usd)}`
+                            : t.spent_usd > 0
+                              ? `已用 ${fmtUSD(t.spent_usd)} · 不限`
+                              : '不限'}
+                        </span>
+                      </div>
+                      {hasBudget && (
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
+                          <div
+                            className="h-full rounded-full"
+                            style={{ width: `${pct}%`, backgroundColor: barColor }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[var(--e-border)] pt-2.5">
+                    <div className="inline-flex items-center gap-1">
+                      <Button size="sm" variant="ghost" onClick={() => openCreateKey(t.name)}>
+                        <IconPlus size={13} />
+                        <span>发 Key</span>
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => onInspectTeamUsage(t.name)}>
+                        <IconChart size={13} />
+                        <span>用量</span>
+                      </Button>
+                    </div>
+                    <div className="inline-flex items-center gap-1">
+                      <Button size="sm" variant="ghost" onClick={() => openEditTeam(t)}>
+                        编辑
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-[var(--e-danger)]"
+                        onClick={() => setConfirmDelTeam(t)}
+                      >
+                        删除
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 虚拟 Key 列表区 */}
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <h2 className="text-[16px] font-semibold text-[var(--e-text)]">
+              {selectedTeam === ''
+                ? '全部虚拟 Key'
+                : selectedTeam === UNGROUPED_TEAM
+                  ? '未分组虚拟 Key'
+                  : `团队「${selectedTeam}」的虚拟 Key`}
+            </h2>
+            <Badge tone="outline">{filteredKeys.length}</Badge>
+          </div>
+          {rows.length > 0 && (
+            <div className="relative w-full max-w-xs">
+              <IconSearch
+                size={15}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--e-muted)]"
+              />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索团队、Key 名或用途…"
+                className="pl-9"
+              />
+            </div>
+          )}
+        </div>
+
+        {rows.length === 0 ? (
+          <EmptyState
+            title="尚未签发任何虚拟 Key"
+            description="先创建一个团队，或直接签发一把虚拟 Key，方便按团队和细分用途统计成本与限流。"
+            action={
+              <Button onClick={() => openCreateKey()}>
+                <IconKey size={15} />
+                <span>签发第一个虚拟 Key</span>
+              </Button>
+            }
+          />
+        ) : (
+          <div className="e-table-wrap">
+            <table className="e-table">
+              <thead>
+                <tr>
+                  <th>团队</th>
+                  <th>Key 名称</th>
+                  <th>用途</th>
+                  <th>Key 前缀</th>
+                  <th>状态</th>
+                  <th>单 Key 预算</th>
+                  <th>速率上限</th>
+                  <th>最后使用</th>
+                  <th className="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredKeys.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
+                      当前分组下暂无匹配的虚拟 Key
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
+                ) : (
+                  filteredKeys.map((v) => (
+                    <tr key={v.app_name}>
+                      <td>
+                        {v.team_name ? (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTeam(v.team_name)}
+                            className="font-medium text-[var(--e-brand-deep)] hover:underline"
+                          >
+                            {v.team_name}
+                          </button>
+                        ) : (
+                          <span className="text-[13px] text-[var(--e-muted)]">未分组</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap font-mono text-[13px] font-medium text-[var(--e-text)]">
+                        {v.label || v.app_name}
+                      </td>
+                      <td>
+                        {v.purpose ? (
+                          <Badge tone={purposeTone(v.purpose)}>{v.purpose}</Badge>
+                        ) : (
+                          <span className="text-[12px] text-[var(--e-muted)]">—</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]">
+                        {v.key_prefix}…
+                      </td>
+                      <td>
+                        <Badge tone={v.enabled ? 'success' : 'warning'}>
+                          {v.enabled ? '启用' : '禁用'}
+                        </Badge>
+                      </td>
+                      <td className="whitespace-nowrap font-mono text-[13px]">
+                        {v.budget_usd > 0 ? (
+                          <span className="text-[var(--e-text)]">
+                            {fmtUSD(v.budget_usd)}{' '}
+                            <span className="text-[12px] text-[var(--e-muted)]">
+                              / {PERIOD_LABELS[v.budget_period] ?? v.budget_period}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[var(--e-muted)]">不限</span>
+                        )}
+                      </td>
+                      <td className="font-mono text-[13px]">
+                        {v.rpm_limit > 0 ? (
+                          <Badge tone="accent">{v.rpm_limit} RPM</Badge>
+                        ) : (
+                          <span className="text-[var(--e-muted)]">不限</span>
+                        )}
+                      </td>
+                      <td className="text-[13px] text-[var(--e-muted)]">
+                        {fmtTime(v.last_used_at)}
+                      </td>
+                      <td className="num">
+                        <div className="inline-flex items-center gap-1">
+                          <Button size="sm" variant="ghost" onClick={() => openLimitEdit(v)}>
+                            <IconSliders size={14} />
+                            <span>限额</span>
+                          </Button>
+                          <Button size="sm" variant="ghost" onClick={() => openMetaEdit(v)}>
+                            <IconTag size={14} />
+                            <span>归属</span>
+                          </Button>
+                          <Button size="sm" variant="ghost" onClick={() => toggleKey(v)}>
+                            {v.enabled ? '禁用' : '启用'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-[var(--e-danger)]"
+                            onClick={() => setConfirmDelKey(v)}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
-      {/* 签发虚拟 Key 弹窗 */}
+      {/* 新建 / 编辑团队弹窗 */}
       <Dialog
-        open={createOpen}
-        title="签发虚拟 Key"
-        description="同名应用重复签发会立即重置旧凭证（原有预算与限流策略自动保留）。"
-        onClose={() => setCreateOpen(false)}
+        open={teamModalOpen}
+        title={editingTeam ? `编辑团队：${editingTeam.name}` : '新建团队'}
+        description="团队用于归集多把不同用途的虚拟 Key，可设置所有 Key 共享的周期总预算上限。"
+        maxWidth="max-w-md"
+        onClose={() => setTeamModalOpen(false)}
         footer={
           <>
-            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+            <Button variant="outline" onClick={() => setTeamModalOpen(false)}>
               取消
             </Button>
-            <Button onClick={submitCreate} disabled={busy}>
-              {busy ? '签发中…' : '签发 Key'}
+            <Button onClick={submitTeam} disabled={busy}>
+              {busy ? '保存中…' : editingTeam ? '保存团队' : '创建团队'}
             </Button>
           </>
         }
       >
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="sm:col-span-2">
-            <Field label="应用名" hint="如 qa-bot、claude-code、primary-node">
+            <Field label="团队 / 应用组名" hint="不能包含斜杠 '/'，如 ciryanna、research、qa-bot">
               <Input
-                value={app}
+                value={teamName}
                 autoFocus
-                placeholder="qa-bot"
-                onChange={(e) => setApp(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && submitCreate()}
+                placeholder="ciryanna"
+                onChange={(e) => setTeamName(e.target.value)}
               />
             </Field>
           </div>
-          <Field label="预算上限（USD，可选）" hint="0 或留空 = 不限；超额返回 402">
+          <div className="sm:col-span-2">
+            <Field label="说明（可选）" hint="简述该团队的业务场景或负责人">
+              <Input
+                value={teamDesc}
+                placeholder="物理教研与智能体生产环境"
+                onChange={(e) => setTeamDesc(e.target.value)}
+              />
+            </Field>
+          </div>
+          <Field label="团队共享预算（USD）" hint="0 或留空 = 不限；超额返回 402">
+            <Input
+              value={teamBudget}
+              placeholder="50.00"
+              inputMode="decimal"
+              onChange={(e) => setTeamBudget(e.target.value)}
+            />
+          </Field>
+          <Field label="预算周期">
+            <Select
+              value={teamPeriod}
+              onChange={(e) => setTeamPeriod(e.target.value as BudgetPeriod)}
+            >
+              <option value="monthly">每月（UTC 月初重置）</option>
+              <option value="daily">每日（UTC 零点重置）</option>
+              <option value="total">累计总额</option>
+            </Select>
+          </Field>
+        </div>
+        {teamErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{teamErr}</p>}
+      </Dialog>
+
+      {/* 签发虚拟 Key 弹窗 */}
+      <Dialog
+        open={createOpen}
+        title="签发虚拟 Key"
+        description="同团队内 Key 名称不重名即可（不同团队可各自拥有 prod / test）。重名签发会立即重置旧凭证。"
+        onClose={() => setCreateOpen(false)}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={submitCreateKey} disabled={busy}>
+              {busy ? '签发中…' : '签发 Key'}
+            </Button>
+          </>
+        }
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="所属团队">
+            <Select value={vkTeam} onChange={(e) => setVkTeam(e.target.value)}>
+              <option value="">未分组（独立 Key）</option>
+              {teams.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Key 名称" hint={vkTeam ? `完整标识将记为 ${vkTeam}/${vkLabel || 'prod'}` : '如 qa-bot'}>
+            <Input
+              value={vkLabel}
+              autoFocus
+              placeholder={vkTeam ? 'prod' : 'qa-bot'}
+              onChange={(e) => setVkLabel(e.target.value)}
+            />
+          </Field>
+          <div className="sm:col-span-2">
+            <Field label="细分用途标签（可选）">
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {PURPOSE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setVkPurpose(preset)}
+                      className={cn(
+                        'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
+                        vkPurpose === preset
+                          ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                          : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                      )}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <Input
+                  value={vkPurpose}
+                  placeholder="可直接填写自定义用途，如 批处理、压测"
+                  onChange={(e) => setVkPurpose(e.target.value)}
+                />
+              </div>
+            </Field>
+          </div>
+          <Field label="单 Key 预算（USD，可选）" hint="0 或留空 = 不限">
             <Input
               value={budgetStr}
               placeholder="10.00"
@@ -403,13 +875,13 @@ export default function VKeys({
               value={period}
               onChange={(e) => setPeriod(e.target.value as BudgetPeriod)}
             >
-              <option value="monthly">每月（UTC 月初重置）</option>
-              <option value="daily">每日（UTC 零点重置）</option>
-              <option value="total">累计总额</option>
+              <option value="monthly">每月</option>
+              <option value="daily">每日</option>
+              <option value="total">累计</option>
             </Select>
           </Field>
           <div className="sm:col-span-2">
-            <Field label="速率上限（RPM，可选）" hint="每分钟最大请求数；0 或留空 = 不限，超限返回 429">
+            <Field label="速率上限（RPM，可选）" hint="每分钟最大请求数；0 或留空 = 不限">
               <Input
                 value={rpmStr}
                 placeholder="60"
@@ -422,11 +894,11 @@ export default function VKeys({
         {createErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{createErr}</p>}
       </Dialog>
 
-      {/* 编辑限额弹窗 */}
+      {/* 配置限额弹窗 */}
       <Dialog
         open={limitTarget !== null}
         title={`配置限额：${limitTarget?.app_name ?? ''}`}
-        description="实时调整该应用的周期预算与每分钟请求上限，填 0 或留空即取消限制。"
+        description="实时调整单 Key 的周期预算与每分钟请求上限（与团队共享预算同时生效）。"
         maxWidth="max-w-md"
         onClose={() => setLimitTarget(null)}
         footer={
@@ -441,7 +913,7 @@ export default function VKeys({
         }
       >
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="预算上限（USD）" hint="0 或留空 = 不限">
+          <Field label="单 Key 预算（USD）" hint="0 或留空 = 不限">
             <Input
               value={editBudget}
               placeholder="0"
@@ -473,19 +945,104 @@ export default function VKeys({
         {limitErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{limitErr}</p>}
       </Dialog>
 
-      {/* 删除确认弹窗 */}
+      {/* 调整归属与用途弹窗 */}
       <Dialog
-        open={confirmDel !== null}
-        title="确认删除虚拟 Key"
-        description={`删除应用 "${confirmDel?.app_name ?? ''}" 的虚拟 Key 后，所有使用该 Key 的客户端将立即收到 401。`}
-        maxWidth="max-w-sm"
-        onClose={() => setConfirmDel(null)}
+        open={metaTarget !== null}
+        title={`调整归属：${metaTarget?.app_name ?? ''}`}
+        description="修改所属团队、团队内名称或细分用途标签，不会改变原有密钥值。"
+        maxWidth="max-w-md"
+        onClose={() => setMetaTarget(null)}
         footer={
           <>
-            <Button variant="outline" onClick={() => setConfirmDel(null)}>
+            <Button variant="outline" onClick={() => setMetaTarget(null)}>
               取消
             </Button>
-            <Button variant="destructive" onClick={confirmRemove}>
+            <Button onClick={submitMeta} disabled={busy}>
+              {busy ? '保存中…' : '保存归属'}
+            </Button>
+          </>
+        }
+      >
+        <div className="grid gap-4">
+          <Field label="所属团队">
+            <Select value={metaTeam} onChange={(e) => setMetaTeam(e.target.value)}>
+              <option value="">未分组</option>
+              {teams.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Key 名称">
+            <Input value={metaLabel} onChange={(e) => setMetaLabel(e.target.value)} />
+          </Field>
+          <Field label="细分用途标签">
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {PURPOSE_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setMetaPurpose(preset)}
+                    className={cn(
+                      'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
+                      metaPurpose === preset
+                        ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                        : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                    )}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <Input
+                value={metaPurpose}
+                placeholder="留空表示不标用途"
+                onChange={(e) => setMetaPurpose(e.target.value)}
+              />
+            </div>
+          </Field>
+        </div>
+        {metaErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{metaErr}</p>}
+      </Dialog>
+
+      {/* 删除团队确认弹窗 */}
+      <Dialog
+        open={confirmDelTeam !== null}
+        title="确认删除团队"
+        description={`确定删除团队 "${confirmDelTeam?.name ?? ''}"？`}
+        maxWidth="max-w-sm"
+        onClose={() => setConfirmDelTeam(null)}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setConfirmDelTeam(null)}>
+              取消
+            </Button>
+            <Button variant="destructive" onClick={confirmRemoveTeam}>
+              删除团队
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-[var(--e-muted)]">
+          删除团队不会吊销其下已签发的虚拟 Key，原有 Key 将安全转入「未分组」且历史账单保留。
+        </p>
+      </Dialog>
+
+      {/* 删除 Key 确认弹窗 */}
+      <Dialog
+        open={confirmDelKey !== null}
+        title="确认删除虚拟 Key"
+        description={`删除 "${confirmDelKey?.app_name ?? ''}" 后，使用该 Key 的客户端将立即收到 401。`}
+        maxWidth="max-w-sm"
+        onClose={() => setConfirmDelKey(null)}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setConfirmDelKey(null)}>
+              取消
+            </Button>
+            <Button variant="destructive" onClick={confirmRemoveKey}>
               删除 Key
             </Button>
           </>
