@@ -80,6 +80,13 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		headers["anthropic-version"] = "2023-06-01"
 	}
+	// Claude Code / Anthropic SDK 依赖 anthropic-beta 启用 prompt caching、
+	// extended thinking 等能力，原样透传（支持多值头合并）。
+	if betas := r.Header.Values("anthropic-beta"); len(betas) > 0 {
+		if joined := strings.TrimSpace(strings.Join(betas, ",")); joined != "" {
+			headers["anthropic-beta"] = joined
+		}
+	}
 
 	resp, err := s.pc.DoWithHeaders(r.Context(), http.MethodPost, upURL, headers, upBody)
 	if err != nil {

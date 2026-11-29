@@ -45,6 +45,7 @@ curl http://localhost:8080/v1/chat/completions \
 | `POST /v1/messages` | Anthropic Messages（Claude Code 直连） | `x-api-key` | x-api-key + anthropic-version |
 | `POST /v1/systemone` | TypeSafe Jev（System One 决策模型） | Bearer | Bearer |
 | `POST /v1beta/models/{provider/}model:method` | Gemini 原生（含 `?alt=sse` 流式与模型列表） | `x-goog-api-key` | x-goog-api-key |
+| `POST /v1beta/decisions` / `POST /v1/decisions` | Gemini Decisions API（如 `gemini-decision-1`） | `x-goog-api-key` | x-goog-api-key |
 | `GET /v1/models` | OpenAI 模型列表 | Bearer | — |
 | `/admin/api/*` + `/` | 管理 API + Web 控制台 | `Bearer $VEYRA_ADMIN_TOKEN` | — |
 
@@ -58,7 +59,8 @@ veyra provider add --name N --kind K --base-url U --api-key K [--region R]
 veyra provider list|enable|disable|remove
 veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
 veyra model list|remove
-veyra vkey add --app A
+veyra vkey add --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
+veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
 veyra vkey list|enable|disable|remove
 veyra usage [--by vkey|provider] [--since 24h|7d|30d]
 ```

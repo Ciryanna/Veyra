@@ -68,6 +68,11 @@ func GeminiURL(baseURL, model, method string) string {
 	return TrimBaseURL(baseURL) + "/models/" + model + ":" + method
 }
 
+// GeminiDecisionsURL 拼上游 Gemini Decisions API 地址（/v1beta/decisions）。
+func GeminiDecisionsURL(baseURL string) string {
+	return TrimBaseURL(baseURL) + "/decisions"
+}
+
 // Do 发 JSON POST 并带上游 Bearer key（OpenAI 生态认证风格）。
 // 失败分类：网络层错误（DNS/连接/超时）返回 error，上游已应答则原样返回
 // *http.Response 由调用方决定如何透传——网关不吞上游错误。

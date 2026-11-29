@@ -1,6 +1,6 @@
 # 构建产物
-veyra.exe
-veyra
+/veyra.exe
+/veyra
 /web/node_modules/
 
 # 运行数据

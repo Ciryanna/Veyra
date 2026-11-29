@@ -124,3 +124,25 @@ func usageAggregate(ctx context.Context, q querier, selectHead string, since, un
 	}
 	return out, rows.Err()
 }
+
+// VKeyCostSince 查询指定 vkey 自 since（Unix 毫秒，0 = 全量）以来的累计成本（nanoUSD）。
+// 命中 idx_usage_vkey_time 索引，供预算拦截热路径使用。
+func (s *Store) VKeyCostSince(ctx context.Context, vkeyID, since int64) (int64, error) {
+	var total int64
+	var err error
+	if since > 0 {
+		err = s.q.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(cost_nano), 0) FROM usage_events WHERE vkey_id = ? AND created_at >= ?`,
+			vkeyID, since,
+		).Scan(&total)
+	} else {
+		err = s.q.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(cost_nano), 0) FROM usage_events WHERE vkey_id = ?`,
+			vkeyID,
+		).Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("查 vkey 累计成本: %w", err)
+	}
+	return total, nil
+}
