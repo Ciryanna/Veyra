@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -59,8 +60,8 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /admin/api/teams", wrap(s.adminDeleteTeam))
 	mux.HandleFunc("GET /admin/api/vkeys", wrap(s.adminListVKeys))
 	mux.HandleFunc("POST /admin/api/vkeys", wrap(s.adminCreateVKey))
-	mux.HandleFunc("PATCH /admin/api/vkeys/enabled", wrap(s.adminPatchVKey))
-	mux.HandleFunc("PATCH /admin/api/vkeys/limits", wrap(s.adminPatchVKeyLimits))
+	mux.HandleFunc("POST /admin/api/vkeys/rotate", wrap(s.adminRotateVKey))
+	mux.HandleFunc("PATCH /admin/api/vkeys/budgets", wrap(s.adminPatchVKeyBudgets))
 	mux.HandleFunc("PATCH /admin/api/vkeys/meta", wrap(s.adminPatchVKeyMeta))
 	mux.HandleFunc("DELETE /admin/api/vkeys", wrap(s.adminDeleteVKey))
 	mux.HandleFunc("GET /admin/api/usage", wrap(s.adminUsage))
@@ -496,6 +497,10 @@ func (s *Server) adminDeleteTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.st.DeleteTeam(r.Context(), name); err != nil {
+		if errors.Is(err, store.ErrTeamHasKeys) {
+			s.writeAPIError(w, 409, "team_has_keys", err.Error())
+			return
+		}
 		s.writeAPIError(w, 404, "team_not_found", err.Error())
 		return
 	}
@@ -503,6 +508,13 @@ func (s *Server) adminDeleteTeam(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- vkeys ----
+
+func vkeyBudgetFields(b store.VKeyBudgets) (daily, weekly, monthly, total float64) {
+	return store.NanoToUSD(b.DailyNano),
+		store.NanoToUSD(b.WeeklyNano),
+		store.NanoToUSD(b.MonthlyNano),
+		store.NanoToUSD(b.TotalNano)
+}
 
 func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 	teamFilter := strings.TrimSpace(r.URL.Query().Get("team"))
@@ -513,12 +525,19 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, len(vs))
 	for i, v := range vs {
+		bd, bw, bm, bt := vkeyBudgetFields(v.Budgets)
 		out[i] = map[string]any{
-			"app_name": v.AppName, "team_name": v.TeamName, "label": v.Label, "purpose": v.Purpose,
-			"key_prefix": v.KeyPrefix, "enabled": v.Enabled,
-			"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
-			"rpm_limit":  v.RPMLimit,
-			"created_at": v.CreatedAt, "last_used_at": v.LastUsedAt,
+			"app_name":           v.AppName,
+			"team_name":          v.TeamName,
+			"label":              v.Label,
+			"purpose":            v.Purpose,
+			"key_prefix":         v.KeyPrefix,
+			"budget_daily_usd":   bd,
+			"budget_weekly_usd":  bw,
+			"budget_monthly_usd": bm,
+			"budget_total_usd":   bt,
+			"created_at":         v.CreatedAt,
+			"last_used_at":       v.LastUsedAt,
 		}
 	}
 	writeJSON(w, 200, out)
@@ -526,16 +545,21 @@ func (s *Server) adminListVKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminCreateVKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AppName      string  `json:"app_name"`
-		TeamName     string  `json:"team_name"`
-		Label        string  `json:"label"`
-		Purpose      string  `json:"purpose"`
-		BudgetUSD    float64 `json:"budget_usd"`
-		BudgetPeriod string  `json:"budget_period"`
-		RPMLimit     int     `json:"rpm_limit"`
+		AppName          string  `json:"app_name"`
+		TeamName         string  `json:"team_name"`
+		Label            string  `json:"label"`
+		Purpose          string  `json:"purpose"`
+		BudgetDailyUSD   float64 `json:"budget_daily_usd"`
+		BudgetWeeklyUSD  float64 `json:"budget_weekly_usd"`
+		BudgetMonthlyUSD float64 `json:"budget_monthly_usd"`
+		BudgetTotalUSD   float64 `json:"budget_total_usd"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		s.writeAPIError(w, 400, "invalid_request", "请求体不是合法 JSON")
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "必须指定所属团队 team_name（虚拟 Key 不能孤立存在）")
 		return
 	}
 	label := strings.TrimSpace(req.Label)
@@ -543,35 +567,70 @@ func (s *Server) adminCreateVKey(w http.ResponseWriter, r *http.Request) {
 		label = strings.TrimSpace(req.AppName)
 	}
 	if label == "" {
-		s.writeAPIError(w, 400, "invalid_request", "需要 app_name 或 label")
+		s.writeAPIError(w, 400, "invalid_request", "需要 label 或 app_name")
 		return
 	}
-	if req.BudgetUSD < 0 || req.RPMLimit < 0 {
-		s.writeAPIError(w, 400, "invalid_limits", "budget_usd 与 rpm_limit 不能为负数")
-		return
-	}
-	if _, err := store.NormalizeBudgetPeriod(req.BudgetPeriod); err != nil {
-		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
+	if req.BudgetDailyUSD < 0 || req.BudgetWeeklyUSD < 0 || req.BudgetMonthlyUSD < 0 || req.BudgetTotalUSD < 0 {
+		s.writeAPIError(w, 400, "invalid_budgets", "预算上限不能为负数")
 		return
 	}
 	key, v, err := s.st.CreateVKeyWithOptions(r.Context(), store.CreateVKeyInput{
-		TeamName:     req.TeamName,
-		Label:        label,
-		Purpose:      req.Purpose,
-		BudgetNano:   store.USDToNano(req.BudgetUSD),
-		BudgetPeriod: req.BudgetPeriod,
-		RPMLimit:     req.RPMLimit,
+		TeamName: req.TeamName,
+		Label:    label,
+		Purpose:  req.Purpose,
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(req.BudgetDailyUSD),
+			WeeklyNano:  store.USDToNano(req.BudgetWeeklyUSD),
+			MonthlyNano: store.USDToNano(req.BudgetMonthlyUSD),
+			TotalNano:   store.USDToNano(req.BudgetTotalUSD),
+		},
 	})
 	if err != nil {
 		s.writeAPIError(w, 400, "create_vkey", err.Error())
 		return
 	}
+	bd, bw, bm, bt := vkeyBudgetFields(v.Budgets)
 	// 明文 key 只在这一刻返回一次，与 CLI 行为一致。
 	writeJSON(w, 201, map[string]any{
-		"app_name": v.AppName, "team_name": v.TeamName, "label": v.Label, "purpose": v.Purpose,
-		"key": key, "key_prefix": v.KeyPrefix,
-		"budget_usd": store.NanoToUSD(v.BudgetNano), "budget_period": v.BudgetPeriod,
-		"rpm_limit": v.RPMLimit,
+		"app_name":           v.AppName,
+		"team_name":          v.TeamName,
+		"label":              v.Label,
+		"purpose":            v.Purpose,
+		"key":                key,
+		"key_prefix":         v.KeyPrefix,
+		"budget_daily_usd":   bd,
+		"budget_weekly_usd":  bw,
+		"budget_monthly_usd": bm,
+		"budget_total_usd":   bt,
+	})
+}
+
+func (s *Server) adminRotateVKey(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AppName string `json:"app_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.AppName) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
+		return
+	}
+	key, v, err := s.st.RotateVKey(r.Context(), req.AppName)
+	if err != nil {
+		s.writeAPIError(w, 404, "vkey_not_found", err.Error())
+		return
+	}
+	bd, bw, bm, bt := vkeyBudgetFields(v.Budgets)
+	writeJSON(w, 200, map[string]any{
+		"app_name":           v.AppName,
+		"team_name":          v.TeamName,
+		"label":              v.Label,
+		"purpose":            v.Purpose,
+		"key":                key,
+		"key_prefix":         v.KeyPrefix,
+		"budget_daily_usd":   bd,
+		"budget_weekly_usd":  bw,
+		"budget_monthly_usd": bm,
+		"budget_total_usd":   bt,
 	})
 }
 
@@ -587,6 +646,10 @@ func (s *Server) adminPatchVKeyMeta(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
 		return
 	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "必须指定所属团队，虚拟 Key 不能移至未分组")
+		return
+	}
 	v, err := s.st.UpdateVKeyMeta(r.Context(), req.AppName, req.TeamName, req.Label, req.Purpose)
 	if err != nil {
 		s.writeAPIError(w, 400, "update_vkey_meta", err.Error())
@@ -598,51 +661,40 @@ func (s *Server) adminPatchVKeyMeta(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) adminPatchVKeyLimits(w http.ResponseWriter, r *http.Request) {
+func (s *Server) adminPatchVKeyBudgets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		AppName      string  `json:"app_name"`
-		BudgetUSD    float64 `json:"budget_usd"`
-		BudgetPeriod string  `json:"budget_period"`
-		RPMLimit     int     `json:"rpm_limit"`
+		AppName          string  `json:"app_name"`
+		BudgetDailyUSD   float64 `json:"budget_daily_usd"`
+		BudgetWeeklyUSD  float64 `json:"budget_weekly_usd"`
+		BudgetMonthlyUSD float64 `json:"budget_monthly_usd"`
+		BudgetTotalUSD   float64 `json:"budget_total_usd"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
 		strings.TrimSpace(req.AppName) == "" {
 		s.writeAPIError(w, 400, "invalid_request", "需要 app_name")
 		return
 	}
-	if req.BudgetUSD < 0 || req.RPMLimit < 0 {
-		s.writeAPIError(w, 400, "invalid_limits", "budget_usd 与 rpm_limit 不能为负数")
+	if req.BudgetDailyUSD < 0 || req.BudgetWeeklyUSD < 0 || req.BudgetMonthlyUSD < 0 || req.BudgetTotalUSD < 0 {
+		s.writeAPIError(w, 400, "invalid_budgets", "预算上限不能为负数")
 		return
 	}
-	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
-	if err != nil {
-		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
-		return
+	b := store.VKeyBudgets{
+		DailyNano:   store.USDToNano(req.BudgetDailyUSD),
+		WeeklyNano:  store.USDToNano(req.BudgetWeeklyUSD),
+		MonthlyNano: store.USDToNano(req.BudgetMonthlyUSD),
+		TotalNano:   store.USDToNano(req.BudgetTotalUSD),
 	}
-	if err := s.st.UpdateVKeyLimits(r.Context(), req.AppName, store.USDToNano(req.BudgetUSD), period, req.RPMLimit); err != nil {
+	if err := s.st.UpdateVKeyBudgets(r.Context(), req.AppName, b); err != nil {
 		s.writeAPIError(w, 404, "vkey_not_found", err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{
-		"ok": true, "budget_usd": req.BudgetUSD, "budget_period": period, "rpm_limit": req.RPMLimit,
+		"ok":                 true,
+		"budget_daily_usd":   req.BudgetDailyUSD,
+		"budget_weekly_usd":  req.BudgetWeeklyUSD,
+		"budget_monthly_usd": req.BudgetMonthlyUSD,
+		"budget_total_usd":   req.BudgetTotalUSD,
 	})
-}
-
-func (s *Server) adminPatchVKey(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		AppName string `json:"app_name"`
-		Enabled bool   `json:"enabled"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
-		strings.TrimSpace(req.AppName) == "" {
-		s.writeAPIError(w, 400, "invalid_request", "需要 app_name 与 enabled")
-		return
-	}
-	if err := s.st.SetVKeyEnabled(r.Context(), req.AppName, req.Enabled); err != nil {
-		s.writeAPIError(w, 404, "vkey_not_found", err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) adminDeleteVKey(w http.ResponseWriter, r *http.Request) {

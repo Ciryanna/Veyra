@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   api,
-  UNGROUPED_TEAM,
   type BudgetPeriod,
   type ModelRow,
   type ProviderRow,
@@ -17,6 +16,7 @@ import {
   IconCopy,
   IconKey,
   IconPlus,
+  IconRefresh,
   IconSearch,
 } from '../components/icons'
 import {
@@ -35,8 +35,9 @@ import {
 import { cn, fmtTime, fmtUSD } from '../lib/utils'
 
 const PERIOD_LABELS: Record<BudgetPeriod, string> = {
-  monthly: '每月',
   daily: '每日',
+  weekly: '每周',
+  monthly: '每月',
   total: '累计',
 }
 
@@ -56,11 +57,13 @@ function parseNonNegNumber(s: string): number | null {
   return n
 }
 
-function parseNonNegInt(s: string): number | null {
-  if (!s.trim()) return 0
-  const n = Number(s)
-  if (!Number.isInteger(n) || n < 0) return null
-  return n
+function formatKeyBudgets(v: VKeyRow): Array<{ label: string; amount: string }> {
+  const out: Array<{ label: string; amount: string }> = []
+  if (v.budget_daily_usd > 0) out.push({ label: '日', amount: fmtUSD(v.budget_daily_usd) })
+  if (v.budget_weekly_usd > 0) out.push({ label: '周', amount: fmtUSD(v.budget_weekly_usd) })
+  if (v.budget_monthly_usd > 0) out.push({ label: '月', amount: fmtUSD(v.budget_monthly_usd) })
+  if (v.budget_total_usd > 0) out.push({ label: '总', amount: fmtUSD(v.budget_total_usd) })
+  return out
 }
 
 export default function VKeys({
@@ -77,9 +80,9 @@ export default function VKeys({
   const [routes, setRoutes] = useState<RouteRow[]>([])
   const [providers, setProviders] = useState<ProviderRow[]>([])
   const [models, setModels] = useState<ModelRow[]>([])
-  const [selectedTeam, setSelectedTeam] = useState('') // "" = 全部, UNGROUPED_TEAM = 未分组, or team name
+  const [selectedTeam, setSelectedTeam] = useState('') // "" = 全部团队, or team name
   const [query, setQuery] = useState('')
-  const [created, setCreated] = useState<VKeyCreated | null>(null)
+  const [created, setCreated] = useState<(VKeyCreated & { rotated?: boolean }) | null>(null)
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -94,27 +97,30 @@ export default function VKeys({
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
 
-  // 右侧抽屉：签发虚拟 Key
+  // 右侧抽屉：签发虚拟 Key（必须归属团队，四维预算可单项或组合填）
   const [createOpen, setCreateOpen] = useState(false)
   const [vkTeam, setVkTeam] = useState('')
   const [vkLabel, setVkLabel] = useState('')
   const [vkPurpose, setVkPurpose] = useState('生产')
-  const [budgetStr, setBudgetStr] = useState('')
-  const [period, setPeriod] = useState<BudgetPeriod>('monthly')
-  const [rpmStr, setRpmStr] = useState('')
+  const [cDaily, setCDaily] = useState('')
+  const [cWeekly, setCWeekly] = useState('')
+  const [cMonthly, setCMonthly] = useState('')
+  const [cTotal, setCTotal] = useState('')
   const [createErr, setCreateErr] = useState('')
 
-  // 右侧抽屉：统一编辑虚拟 Key（归属用途 + 预算限额 + 启停/删除）
+  // 右侧抽屉：统一编辑虚拟 Key（归属用途 + 四维预算 + 轮换/删除）
   const [editKeyApp, setEditKeyApp] = useState<string | null>(null)
   const [metaTeam, setMetaTeam] = useState('')
   const [metaLabel, setMetaLabel] = useState('')
   const [metaPurpose, setMetaPurpose] = useState('')
-  const [editBudget, setEditBudget] = useState('')
-  const [editPeriod, setEditPeriod] = useState<BudgetPeriod>('monthly')
-  const [editRpm, setEditRpm] = useState('')
+  const [eDaily, setEDaily] = useState('')
+  const [eWeekly, setEWeekly] = useState('')
+  const [eMonthly, setEMonthly] = useState('')
+  const [eTotal, setETotal] = useState('')
   const [editKeyErr, setEditKeyErr] = useState('')
 
-  // 删除 Key 确认
+  // 轮换 / 删除 Key 确认弹窗
+  const [confirmRotateKey, setConfirmRotateKey] = useState<VKeyRow | null>(null)
   const [confirmDelKey, setConfirmDelKey] = useState<VKeyRow | null>(null)
 
   const load = useCallback(async () => {
@@ -140,15 +146,10 @@ export default function VKeys({
     load()
   }, [load])
 
-  const ungroupedCount = useMemo(() => rows.filter((v) => !v.team_name).length, [rows])
-
   const filteredKeys = useMemo(() => {
     const q = query.trim().toLowerCase()
     return rows.filter((v) => {
-      if (selectedTeam === UNGROUPED_TEAM && v.team_name) return false
-      if (selectedTeam && selectedTeam !== UNGROUPED_TEAM && v.team_name !== selectedTeam) {
-        return false
-      }
+      if (selectedTeam && v.team_name !== selectedTeam) return false
       if (
         q &&
         !v.app_name.toLowerCase().includes(q) &&
@@ -249,7 +250,7 @@ export default function VKeys({
       await api('DELETE', `/admin/api/teams?name=${encodeURIComponent(target.name)}`)
       if (selectedTeam === target.name) setSelectedTeam('')
       if (editingTeam?.name === target.name) setTeamDrawerOpen(false)
-      onNotify(`已删除团队 ${target.name}（原有 Key 已转入未分组）`)
+      onNotify(`已删除团队 ${target.name}`)
       await load()
     } catch (e) {
       onError(e)
@@ -259,37 +260,40 @@ export default function VKeys({
   // ---- 虚拟 Key 操作 ----
 
   function openCreateKey(presetTeam?: string) {
+    if (teams.length === 0) {
+      onNotify('请先创建一个团队，虚拟 Key 必须归属团队')
+      openCreateTeam()
+      return
+    }
     closeAllDrawers()
-    const initialTeam =
-      presetTeam !== undefined
-        ? presetTeam
-        : selectedTeam && selectedTeam !== UNGROUPED_TEAM
-          ? selectedTeam
-          : ''
+    const initialTeam = presetTeam || selectedTeam || teams[0].name
     setVkTeam(initialTeam)
     setVkLabel('')
     setVkPurpose('生产')
-    setBudgetStr('')
-    setPeriod('monthly')
-    setRpmStr('')
+    setCDaily('')
+    setCWeekly('')
+    setCMonthly('')
+    setCTotal('')
     setCreateErr('')
     setCreateOpen(true)
   }
 
   async function submitCreateKey() {
     setCreateErr('')
+    if (!vkTeam) {
+      setCreateErr('必须选择一个所属团队')
+      return
+    }
     if (!vkLabel.trim()) {
-      setCreateErr('Key 名称必填（如 prod、test 或应用名）')
+      setCreateErr('Key 名称必填（如 prod、test）')
       return
     }
-    const b = parseNonNegNumber(budgetStr)
-    const r = parseNonNegInt(rpmStr)
-    if (b === null) {
-      setCreateErr('预算上限需为非负数字（美元）')
-      return
-    }
-    if (r === null) {
-      setCreateErr('RPM 限流需为非负整数')
+    const d = parseNonNegNumber(cDaily)
+    const w = parseNonNegNumber(cWeekly)
+    const m = parseNonNegNumber(cMonthly)
+    const tot = parseNonNegNumber(cTotal)
+    if (d === null || w === null || m === null || tot === null) {
+      setCreateErr('各项预算均需为非负数字（美元，留空 = 不限）')
       return
     }
     setBusy(true)
@@ -298,11 +302,12 @@ export default function VKeys({
         team_name: vkTeam,
         label: vkLabel.trim(),
         purpose: vkPurpose.trim(),
-        budget_usd: b,
-        budget_period: period,
-        rpm_limit: r,
+        budget_daily_usd: d,
+        budget_weekly_usd: w,
+        budget_monthly_usd: m,
+        budget_total_usd: tot,
       })
-      setCreated(c)
+      setCreated({ ...c, rotated: false })
       setCopied(false)
       setCreateOpen(false)
       onNotify(`已签发虚拟 Key：${c.app_name}`)
@@ -317,53 +322,62 @@ export default function VKeys({
   function openEditKey(v: VKeyRow) {
     closeAllDrawers()
     setEditKeyApp(v.app_name)
-    setMetaTeam(v.team_name || '')
+    setMetaTeam(v.team_name)
     setMetaLabel(v.label || v.app_name)
     setMetaPurpose(v.purpose || '')
-    setEditBudget(v.budget_usd > 0 ? String(v.budget_usd) : '')
-    setEditPeriod(v.budget_period || 'monthly')
-    setEditRpm(v.rpm_limit > 0 ? String(v.rpm_limit) : '')
+    setEDaily(v.budget_daily_usd > 0 ? String(v.budget_daily_usd) : '')
+    setEWeekly(v.budget_weekly_usd > 0 ? String(v.budget_weekly_usd) : '')
+    setEMonthly(v.budget_monthly_usd > 0 ? String(v.budget_monthly_usd) : '')
+    setETotal(v.budget_total_usd > 0 ? String(v.budget_total_usd) : '')
     setEditKeyErr('')
   }
 
   async function submitEditKey() {
     if (!editKeyTarget) return
     setEditKeyErr('')
+    if (!metaTeam) {
+      setEditKeyErr('必须指定所属团队')
+      return
+    }
     const trimmedLabel = metaLabel.trim()
     if (!trimmedLabel) {
       setEditKeyErr('Key 名称不能为空')
       return
     }
-    const b = parseNonNegNumber(editBudget)
-    const r = parseNonNegInt(editRpm)
-    if (b === null || r === null) {
-      setEditKeyErr('预算与 RPM 均需为非负数（0 或留空表示不限）')
+    const d = parseNonNegNumber(eDaily)
+    const w = parseNonNegNumber(eWeekly)
+    const m = parseNonNegNumber(eMonthly)
+    const tot = parseNonNegNumber(eTotal)
+    if (d === null || w === null || m === null || tot === null) {
+      setEditKeyErr('各项预算均需为非负数字（美元，0 或留空 = 不限）')
       return
     }
 
-    const limitsChanged =
-      b !== editKeyTarget.budget_usd ||
-      editPeriod !== (editKeyTarget.budget_period || 'monthly') ||
-      r !== editKeyTarget.rpm_limit
+    const budgetsChanged =
+      d !== editKeyTarget.budget_daily_usd ||
+      w !== editKeyTarget.budget_weekly_usd ||
+      m !== editKeyTarget.budget_monthly_usd ||
+      tot !== editKeyTarget.budget_total_usd
     const metaChanged =
-      metaTeam !== (editKeyTarget.team_name || '') ||
+      metaTeam !== editKeyTarget.team_name ||
       trimmedLabel !== (editKeyTarget.label || editKeyTarget.app_name) ||
       metaPurpose.trim() !== (editKeyTarget.purpose || '')
 
-    if (!limitsChanged && !metaChanged) {
+    if (!budgetsChanged && !metaChanged) {
       setEditKeyApp(null)
       return
     }
 
     setBusy(true)
     try {
-      // 先更新限额（仍用当前 app_name），再更新归属/名称（可能变更 app_name）
-      if (limitsChanged) {
-        await api('PATCH', '/admin/api/vkeys/limits', {
+      // 先更新预算（仍用当前 app_name），再更新归属/名称（可能变更 app_name）
+      if (budgetsChanged) {
+        await api('PATCH', '/admin/api/vkeys/budgets', {
           app_name: editKeyTarget.app_name,
-          budget_usd: b,
-          budget_period: editPeriod,
-          rpm_limit: r,
+          budget_daily_usd: d,
+          budget_weekly_usd: w,
+          budget_monthly_usd: m,
+          budget_total_usd: tot,
         })
       }
       if (metaChanged) {
@@ -384,13 +398,24 @@ export default function VKeys({
     }
   }
 
-  async function toggleKey(v: VKeyRow) {
+  async function confirmRotate() {
+    if (!confirmRotateKey) return
+    const target = confirmRotateKey
+    setConfirmRotateKey(null)
+    setBusy(true)
     try {
-      await api('PATCH', '/admin/api/vkeys/enabled', { app_name: v.app_name, enabled: !v.enabled })
-      onNotify(`${v.app_name} 已${v.enabled ? '禁用' : '启用'}`)
+      const c = await api<VKeyCreated>('POST', '/admin/api/vkeys/rotate', {
+        app_name: target.app_name,
+      })
+      setCreated({ ...c, rotated: true })
+      setCopied(false)
+      if (editKeyApp === target.app_name) setEditKeyApp(null)
+      onNotify(`已轮换 ${target.app_name}，旧密钥立即失效`)
       await load()
     } catch (e) {
       onError(e)
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -421,7 +446,7 @@ export default function VKeys({
 
   return (
     <div className="flex flex-col gap-6">
-      {/* 页头：仅一个实心紫按钮（签发虚拟 Key），新建团队用描边按钮 */}
+      {/* 页头：每区仅一个实心紫按钮（签发虚拟 Key），新建团队用描边按钮 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -432,7 +457,7 @@ export default function VKeys({
             <Badge tone="outline">{rows.length} Key</Badge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            按应用/团队分组管理虚拟 Key、团队共享预算与模型访问范围；点击任意团队卡片或 Key 行在右侧编辑
+            所有虚拟 Key 均归属于指定团队，支持团队共享预算、模型访问范围与单 Key 多周期预算；点击卡片或行在右侧编辑
           </p>
         </div>
 
@@ -448,11 +473,11 @@ export default function VKeys({
         </div>
       </div>
 
-      {/* 一次性明文 Key 展示条 */}
+      {/* 一次性明文 Key 展示条（新建或轮换后） */}
       {created && (
         <Alert
           tone="success"
-          title={`已签发 "${created.app_name}"${created.purpose ? `（${created.purpose}）` : ''} —— 明文仅显示这一次`}
+          title={`${created.rotated ? '已轮换' : '已签发'} "${created.app_name}"${created.purpose ? `（${created.purpose}）` : ''} —— 明文仅显示这一次${created.rotated ? '，旧密钥已失效' : ''}`}
         >
           <div className="mt-2 flex flex-col gap-3">
             <code className="block break-all rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2.5 font-mono text-[13px] text-[var(--e-text)]">
@@ -505,28 +530,15 @@ export default function VKeys({
                 <span className="font-mono text-[11px] opacity-80">{t.key_count}</span>
               </button>
             ))}
-            <button
-              type="button"
-              onClick={() => setSelectedTeam(UNGROUPED_TEAM)}
-              className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors duration-150',
-                selectedTeam === UNGROUPED_TEAM
-                  ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
-                  : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
-              )}
-            >
-              <span>未分组</span>
-              <span className="font-mono text-[11px] opacity-80">{ungroupedCount}</span>
-            </button>
           </div>
         </div>
 
         {teams.length === 0 ? (
           <Card className="flex flex-wrap items-center justify-between gap-3 border-dashed px-5 py-4">
             <div>
-              <p className="text-[14px] font-medium text-[var(--e-text)]">暂无团队分组</p>
+              <p className="text-[14px] font-medium text-[var(--e-text)]">尚未创建团队</p>
               <p className="text-[13px] text-[var(--e-muted)]">
-                创建团队后可在同一团队下按用途（生产 / 测试 / 开发）签发多把 Key，并共享周期总预算与按团队统计用量。
+                所有虚拟 Key 必须归属一个团队。请先创建团队，再在其下按用途签发多把虚拟 Key。
               </p>
             </div>
             <Button variant="outline" size="sm" onClick={openCreateTeam}>
@@ -582,7 +594,7 @@ export default function VKeys({
                         </p>
                       </div>
                       <Badge tone={isEditingThis ? 'primary' : 'outline'}>
-                        {t.active_key_count}/{t.key_count} Key
+                        {t.key_count} Key
                       </Badge>
                     </div>
 
@@ -670,11 +682,7 @@ export default function VKeys({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <h2 className="text-[16px] font-semibold text-[var(--e-text)]">
-              {selectedTeam === ''
-                ? '全部虚拟 Key'
-                : selectedTeam === UNGROUPED_TEAM
-                  ? '未分组虚拟 Key'
-                  : `团队「${selectedTeam}」的虚拟 Key`}
+              {selectedTeam === '' ? '全部虚拟 Key' : `团队「${selectedTeam}」的虚拟 Key`}
             </h2>
             <Badge tone="outline">{filteredKeys.length}</Badge>
           </div>
@@ -697,12 +705,23 @@ export default function VKeys({
         {rows.length === 0 ? (
           <EmptyState
             title="尚未签发任何虚拟 Key"
-            description="先创建一个团队，或直接签发一把虚拟 Key，方便按团队和细分用途统计成本与限流。"
+            description={
+              teams.length === 0
+                ? '请先创建一个团队，再在其下按细分用途签发虚拟 Key。'
+                : '在已有团队下按细分用途（生产 / 测试 / 开发）签发虚拟 Key，支持独立多周期预算与随时轮换。'
+            }
             action={
-              <Button onClick={() => openCreateKey()}>
-                <IconKey size={15} />
-                <span>签发第一个虚拟 Key</span>
-              </Button>
+              teams.length === 0 ? (
+                <Button onClick={openCreateTeam}>
+                  <IconPlus size={15} />
+                  <span>创建第一个团队</span>
+                </Button>
+              ) : (
+                <Button onClick={() => openCreateKey()}>
+                  <IconKey size={15} />
+                  <span>签发第一个虚拟 Key</span>
+                </Button>
+              )
             }
           />
         ) : (
@@ -714,9 +733,7 @@ export default function VKeys({
                   <th>Key 名称</th>
                   <th>用途</th>
                   <th>Key 前缀</th>
-                  <th>状态</th>
                   <th>单 Key 预算</th>
-                  <th>速率上限</th>
                   <th>最后使用</th>
                   <th className="num">操作</th>
                 </tr>
@@ -724,13 +741,14 @@ export default function VKeys({
               <tbody>
                 {filteredKeys.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
+                    <td colSpan={7} className="py-10 text-center text-[14px] text-[var(--e-muted)]">
                       当前分组下暂无匹配的虚拟 Key
                     </td>
                   </tr>
                 ) : (
                   filteredKeys.map((v) => {
                     const active = editKeyTarget?.app_name === v.app_name
+                    const budgetItems = formatKeyBudgets(v)
                     return (
                       <tr
                         key={v.app_name}
@@ -738,20 +756,16 @@ export default function VKeys({
                         className={cn('cursor-pointer', active && 'is-active')}
                       >
                         <td className="whitespace-nowrap">
-                          {v.team_name ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setSelectedTeam(v.team_name)
-                              }}
-                              className="font-medium text-[var(--e-brand-deep)] hover:underline"
-                            >
-                              {v.team_name}
-                            </button>
-                          ) : (
-                            <span className="text-[13px] text-[var(--e-muted)]">未分组</span>
-                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setSelectedTeam(v.team_name)
+                            }}
+                            className="font-medium text-[var(--e-brand-deep)] hover:underline"
+                          >
+                            {v.team_name}
+                          </button>
                         </td>
                         <td className="whitespace-nowrap font-mono text-[13px] font-medium text-[var(--e-text)]">
                           {v.label || v.app_name}
@@ -764,33 +778,22 @@ export default function VKeys({
                           )}
                         </td>
                         <td
-                          className="max-w-[112px] truncate whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]"
+                          className="max-w-[116px] truncate whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]"
                           title={v.key_prefix}
                         >
                           {v.key_prefix}…
                         </td>
-                        <td className="whitespace-nowrap">
-                          <Badge tone={v.enabled ? 'success' : 'warning'}>
-                            {v.enabled ? '启用' : '禁用'}
-                          </Badge>
-                        </td>
-                        <td className="whitespace-nowrap font-mono text-[13px]">
-                          {v.budget_usd > 0 ? (
-                            <span className="text-[var(--e-text)]">
-                              {fmtUSD(v.budget_usd)}{' '}
-                              <span className="text-[12px] text-[var(--e-muted)]">
-                                / {PERIOD_LABELS[v.budget_period] ?? v.budget_period}
-                              </span>
-                            </span>
+                        <td>
+                          {budgetItems.length === 0 ? (
+                            <span className="text-[13px] text-[var(--e-muted)]">不限</span>
                           ) : (
-                            <span className="text-[var(--e-muted)]">不限</span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap font-mono text-[13px]">
-                          {v.rpm_limit > 0 ? (
-                            <Badge tone="accent">{v.rpm_limit} RPM</Badge>
-                          ) : (
-                            <span className="text-[var(--e-muted)]">不限</span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              {budgetItems.map((it) => (
+                                <Badge key={it.label} tone="outline" className="font-mono">
+                                  {it.label} {it.amount}
+                                </Badge>
+                              ))}
+                            </div>
                           )}
                         </td>
                         <td className="whitespace-nowrap text-[13px] text-[var(--e-muted)]">
@@ -804,10 +807,11 @@ export default function VKeys({
                             <Button
                               size="sm"
                               variant="ghost"
-                              className="px-2"
-                              onClick={() => toggleKey(v)}
+                              className="gap-1 px-2"
+                              onClick={() => setConfirmRotateKey(v)}
                             >
-                              {v.enabled ? '禁用' : '启用'}
+                              <IconRefresh size={13} />
+                              <span>轮换</span>
                             </Button>
                             <Button
                               size="sm"
@@ -893,8 +897,9 @@ export default function VKeys({
               value={teamPeriod}
               onChange={(e) => setTeamPeriod(e.target.value as BudgetPeriod)}
             >
-              <option value="monthly">每月（UTC 月初重置）</option>
               <option value="daily">每日（UTC 零点重置）</option>
+              <option value="weekly">每周（UTC 周一重置）</option>
+              <option value="monthly">每月（UTC 月初重置）</option>
               <option value="total">累计总额</option>
             </Select>
           </Field>
@@ -1014,7 +1019,7 @@ export default function VKeys({
       <Drawer
         open={createOpen}
         title="签发虚拟 Key"
-        description="同团队内 Key 名称不重名即可（不同团队可各自拥有 prod / test）。重名签发会立即重置旧凭证。"
+        description="虚拟 Key 必须归属一个团队，同团队内 Key 名唯一。预算四项可只填一项或任意组合生效。"
         width="max-w-[500px]"
         onClose={() => setCreateOpen(false)}
         footer={
@@ -1028,98 +1033,113 @@ export default function VKeys({
           </>
         }
       >
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="所属团队">
-            <Select value={vkTeam} onChange={(e) => setVkTeam(e.target.value)}>
-              <option value="">未分组（独立 Key）</option>
-              {teams.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field
-            label="Key 名称"
-            hint={vkTeam ? `完整标识将记为 ${vkTeam}/${vkLabel || 'prod'}` : '如 qa-bot'}
-          >
-            <Input
-              value={vkLabel}
-              autoFocus
-              placeholder={vkTeam ? 'prod' : 'qa-bot'}
-              onChange={(e) => setVkLabel(e.target.value)}
-            />
-          </Field>
-          <div className="sm:col-span-2">
-            <Field label="细分用途标签（可选）">
-              <div className="flex flex-col gap-2">
-                <div className="flex flex-wrap gap-1.5">
-                  {PURPOSE_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setVkPurpose(preset)}
-                      className={cn(
-                        'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
-                        vkPurpose === preset
-                          ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
-                          : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
-                      )}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-                <Input
-                  value={vkPurpose}
-                  placeholder="可直接填写自定义用途，如 批处理、压测"
-                  onChange={(e) => setVkPurpose(e.target.value)}
-                />
-              </div>
+        <div className="flex flex-col gap-5">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="所属团队">
+              <Select value={vkTeam} onChange={(e) => setVkTeam(e.target.value)}>
+                {teams.map((t) => (
+                  <option key={t.name} value={t.name}>
+                    {t.name}
+                  </option>
+                ))}
+              </Select>
             </Field>
-          </div>
-          <Field label="单 Key 预算（USD，可选）" hint="0 或留空 = 不限">
-            <Input
-              value={budgetStr}
-              placeholder="10.00"
-              inputMode="decimal"
-              onChange={(e) => setBudgetStr(e.target.value)}
-            />
-          </Field>
-          <Field label="预算周期">
-            <Select value={period} onChange={(e) => setPeriod(e.target.value as BudgetPeriod)}>
-              <option value="monthly">每月</option>
-              <option value="daily">每日</option>
-              <option value="total">累计</option>
-            </Select>
-          </Field>
-          <div className="sm:col-span-2">
-            <Field label="速率上限（RPM，可选）" hint="每分钟最大请求数；0 或留空 = 不限">
+            <Field label="Key 名称" hint={`完整标识：${vkTeam}/${vkLabel || 'prod'}`}>
               <Input
-                value={rpmStr}
-                placeholder="60"
-                inputMode="numeric"
-                onChange={(e) => setRpmStr(e.target.value)}
+                value={vkLabel}
+                autoFocus
+                placeholder="prod"
+                onChange={(e) => setVkLabel(e.target.value)}
               />
             </Field>
+            <div className="sm:col-span-2">
+              <Field label="细分用途标签（可选）">
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    {PURPOSE_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setVkPurpose(preset)}
+                        className={cn(
+                          'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
+                          vkPurpose === preset
+                            ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                            : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                        )}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <Input
+                    value={vkPurpose}
+                    placeholder="可直接填写自定义用途，如 批处理、压测"
+                    onChange={(e) => setVkPurpose(e.target.value)}
+                  />
+                </div>
+              </Field>
+            </div>
           </div>
+
+          <div className="border-t border-[var(--e-border)] pt-5">
+            <h4 className="text-[13px] font-semibold text-[var(--e-brand-deep)]">
+              单 Key 预算上限（USD，可选）
+            </h4>
+            <p className="mt-0.5 mb-3.5 text-[12px] text-[var(--e-muted)]">
+              四项相互独立，可只填一项或同时启用多项；留空或填 0 表示该维度不限。
+            </p>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="每日预算" hint="UTC 每日 00:00 重置">
+                <Input
+                  value={cDaily}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setCDaily(e.target.value)}
+                />
+              </Field>
+              <Field label="每周预算" hint="UTC 每周一 00:00 重置">
+                <Input
+                  value={cWeekly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setCWeekly(e.target.value)}
+                />
+              </Field>
+              <Field label="每月预算" hint="UTC 每月 1 日重置">
+                <Input
+                  value={cMonthly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setCMonthly(e.target.value)}
+                />
+              </Field>
+              <Field label="累计预算" hint="历史总累计上限">
+                <Input
+                  value={cTotal}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setCTotal(e.target.value)}
+                />
+              </Field>
+            </div>
+          </div>
+
+          {createErr && <p className="text-[13px] text-[var(--e-danger)]">{createErr}</p>}
         </div>
-        {createErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{createErr}</p>}
       </Drawer>
 
-      {/* 右侧抽屉：统一编辑虚拟 Key（归属用途 + 预算与速率限额） */}
+      {/* 右侧抽屉：统一编辑虚拟 Key（归属用途 + 四维预算 + 轮换/删除） */}
       <Drawer
         open={editKeyTarget !== null}
         title={`配置虚拟 Key：${editKeyTarget?.app_name ?? ''}`}
-        description="实时调整团队归属、用途标签、单 Key 周期预算与 RPM 上限，不会改变原有密钥值。"
+        description="实时调整团队归属、用途标签与四维预算上限，不会改变原有密钥值；如需更换密钥请点击左下角「轮换 Key」。"
         width="max-w-[500px]"
         onClose={() => setEditKeyApp(null)}
         headerExtra={
           editKeyTarget ? (
             <div className="flex flex-wrap items-center gap-2 text-[12px]">
-              <Badge tone={editKeyTarget.enabled ? 'success' : 'warning'}>
-                {editKeyTarget.enabled ? '启用中' : '已禁用'}
-              </Badge>
+              <Badge tone="primary">{editKeyTarget.team_name}</Badge>
               <span className="font-mono text-[var(--e-muted)]">
                 前缀：{editKeyTarget.key_prefix}…
               </span>
@@ -1129,8 +1149,13 @@ export default function VKeys({
         footerLeft={
           editKeyTarget ? (
             <>
-              <Button size="sm" variant="outline" onClick={() => toggleKey(editKeyTarget)}>
-                {editKeyTarget.enabled ? '禁用 Key' : '启用 Key'}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setConfirmRotateKey(editKeyTarget)}
+              >
+                <IconRefresh size={14} />
+                <span>轮换 Key</span>
               </Button>
               <Button
                 size="sm"
@@ -1160,7 +1185,6 @@ export default function VKeys({
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="所属团队">
                 <Select value={metaTeam} onChange={(e) => setMetaTeam(e.target.value)}>
-                  <option value="">未分组</option>
                   {teams.map((t) => (
                     <option key={t.name} value={t.name}>
                       {t.name}
@@ -1203,44 +1227,75 @@ export default function VKeys({
           </div>
 
           <div className="border-t border-[var(--e-border)] pt-5">
-            <h4 className="mb-3.5 text-[13px] font-semibold text-[var(--e-brand-deep)]">
-              单 Key 预算与速率限额
+            <h4 className="text-[13px] font-semibold text-[var(--e-brand-deep)]">
+              单 Key 预算上限（USD）
             </h4>
+            <p className="mt-0.5 mb-3.5 text-[12px] text-[var(--e-muted)]">
+              可只填一项或四项同时组合生效（同时叠加团队共享预算）；留空或 0 表示该维度不限。
+            </p>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="单 Key 预算（USD）" hint="0 或留空 = 不限">
+              <Field label="每日预算" hint="UTC 每日 00:00 重置">
                 <Input
-                  value={editBudget}
-                  placeholder="0"
+                  value={eDaily}
+                  placeholder="不限"
                   inputMode="decimal"
-                  onChange={(e) => setEditBudget(e.target.value)}
+                  onChange={(e) => setEDaily(e.target.value)}
                 />
               </Field>
-              <Field label="预算周期">
-                <Select
-                  value={editPeriod}
-                  onChange={(e) => setEditPeriod(e.target.value as BudgetPeriod)}
-                >
-                  <option value="monthly">每月</option>
-                  <option value="daily">每日</option>
-                  <option value="total">累计</option>
-                </Select>
+              <Field label="每周预算" hint="UTC 每周一 00:00 重置">
+                <Input
+                  value={eWeekly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setEWeekly(e.target.value)}
+                />
               </Field>
-              <div className="sm:col-span-2">
-                <Field label="速率上限（RPM）" hint="每分钟最大请求数，0 或留空 = 不限">
-                  <Input
-                    value={editRpm}
-                    placeholder="0"
-                    inputMode="numeric"
-                    onChange={(e) => setEditRpm(e.target.value)}
-                  />
-                </Field>
-              </div>
+              <Field label="每月预算" hint="UTC 每月 1 日重置">
+                <Input
+                  value={eMonthly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setEMonthly(e.target.value)}
+                />
+              </Field>
+              <Field label="累计预算" hint="历史总累计上限">
+                <Input
+                  value={eTotal}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setETotal(e.target.value)}
+                />
+              </Field>
             </div>
           </div>
 
           {editKeyErr && <p className="text-[13px] text-[var(--e-danger)]">{editKeyErr}</p>}
         </div>
       </Drawer>
+
+      {/* 轮换 Key 确认弹窗 */}
+      <Dialog
+        open={confirmRotateKey !== null}
+        title="确认轮换虚拟 Key"
+        description={`为 "${confirmRotateKey?.app_name ?? ''}" 生成全新密钥，旧密钥将立即失效。`}
+        maxWidth="max-w-sm"
+        onClose={() => setConfirmRotateKey(null)}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setConfirmRotateKey(null)}>
+              取消
+            </Button>
+            <Button onClick={confirmRotate} disabled={busy}>
+              <IconRefresh size={14} />
+              <span>立即轮换</span>
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-[var(--e-muted)]">
+          原有团队归属、用途标签、预算上限与历史用量账单全部保留；新明文密钥生成后仅展示一次。
+        </p>
+      </Dialog>
 
       {/* 删除团队确认弹窗 */}
       <Dialog
@@ -1254,15 +1309,25 @@ export default function VKeys({
             <Button variant="outline" onClick={() => setConfirmDelTeam(null)}>
               取消
             </Button>
-            <Button variant="destructive" onClick={confirmRemoveTeam}>
+            <Button
+              variant="destructive"
+              disabled={(confirmDelTeam?.key_count ?? 0) > 0}
+              onClick={confirmRemoveTeam}
+            >
               删除团队
             </Button>
           </>
         }
       >
-        <p className="text-[13px] text-[var(--e-muted)]">
-          删除团队不会吊销其下已签发的虚拟 Key，原有 Key 将安全转入「未分组」且历史账单保留。
-        </p>
+        {(confirmDelTeam?.key_count ?? 0) > 0 ? (
+          <p className="text-[13px] text-[var(--e-danger)]">
+            该团队下仍有 {confirmDelTeam?.key_count} 把虚拟 Key。为避免孤立 Key，请先将这些 Key 迁移到其他团队或删除后再删除团队。
+          </p>
+        ) : (
+          <p className="text-[13px] text-[var(--e-muted)]">
+            删除后团队配置不可恢复，历史用量账单会保留在数据库中。
+          </p>
+        )}
       </Dialog>
 
       {/* 删除 Key 确认弹窗 */}
@@ -1284,7 +1349,7 @@ export default function VKeys({
         }
       >
         <p className="text-[13px] text-[var(--e-muted)]">
-          该操作不可撤销；如需临时停用，建议改为「禁用」以便日后恢复。
+          该操作不可撤销；如只是怀疑泄漏需要更换凭证，建议使用「轮换 Key」原地替换。
         </p>
       </Dialog>
     </div>

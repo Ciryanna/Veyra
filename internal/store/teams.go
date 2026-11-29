@@ -17,7 +17,10 @@ const (
 	UngroupedTeamLabel = "未分组"
 )
 
-var ErrTeamNotFound = errors.New("团队不存在")
+var (
+	ErrTeamNotFound = errors.New("团队不存在")
+	ErrTeamHasKeys  = errors.New("团队下仍有虚拟 Key，请先迁移或删除后再删除团队")
+)
 
 // Team 表示一个业务团队或应用组，旗下可签发多把不同用途（如 prod/test/dev）的虚拟 Key，
 // 并支持可选的团队级共享周期预算与允许访问的路由/模型范围。
@@ -269,16 +272,21 @@ func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	return out, nil
 }
 
-// DeleteTeam 删除团队。不会吊销其下虚拟 Key，原有 Key 转为“未分组”（team_id = NULL）。
+// DeleteTeam 删除团队。为杜绝孤立 Key，若团队下仍有虚拟 Key 则拒绝删除（ErrTeamHasKeys）。
 func (s *Store) DeleteTeam(ctx context.Context, name string) error {
 	return s.WithinTx(ctx, func(tx *Store) error {
 		t, err := tx.GetTeamByName(ctx, name)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.q.ExecContext(ctx,
-			`UPDATE vkeys SET team_id = NULL, label = '' WHERE team_id = ?`, t.ID); err != nil {
-			return fmt.Errorf("解绑 team %s 下 vkeys: %w", name, err)
+		var keyCount int64
+		if err := tx.q.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM vkeys WHERE team_id = ?`, t.ID,
+		).Scan(&keyCount); err != nil {
+			return fmt.Errorf("统计 team %s 下 vkeys: %w", name, err)
+		}
+		if keyCount > 0 {
+			return fmt.Errorf("%w（当前 %d 把）", ErrTeamHasKeys, keyCount)
 		}
 		res, err := tx.q.ExecContext(ctx, `DELETE FROM teams WHERE id = ?`, t.ID)
 		if err != nil {

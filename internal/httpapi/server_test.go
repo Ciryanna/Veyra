@@ -124,7 +124,10 @@ func (g *gateway) lastUpReq() upReqSnapshot {
 
 func (g *gateway) newVKey(app string) string {
 	g.t.Helper()
-	key, _, err := g.st.CreateVKey(g.t.Context(), app)
+	if _, err := g.st.UpsertTeam(g.t.Context(), store.Team{Name: "default"}); err != nil {
+		g.t.Fatalf("建默认团队: %v", err)
+	}
+	key, _, err := g.st.CreateVKey(g.t.Context(), "default", app)
 	if err != nil {
 		g.t.Fatalf("签发 vkey: %v", err)
 	}

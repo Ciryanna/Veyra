@@ -146,7 +146,11 @@ func TestAdminProviderFlow(t *testing.T) {
 func TestAdminVKeyFlow(t *testing.T) {
 	g := newAdminGateway(t)
 
-	resp, out := g.adminDo("POST", "/admin/api/vkeys", map[string]any{"app_name": "writer"})
+	resp, out := g.adminDo("PUT", "/admin/api/teams", map[string]any{"name": "content"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("建团队失败: %d %s", resp.StatusCode, out)
+	}
+	resp, out = g.adminDo("POST", "/admin/api/vkeys", map[string]any{"team_name": "content", "label": "writer"})
 	if resp.StatusCode != 201 {
 		t.Fatalf("签发失败: %d %s", resp.StatusCode, out)
 	}
@@ -163,23 +167,34 @@ func TestAdminVKeyFlow(t *testing.T) {
 	}
 
 	resp, out = g.adminDo("GET", "/admin/api/vkeys", nil)
-	if !strings.Contains(out, `"app_name":"writer"`) {
-		t.Fatalf("列表应含 writer: %s", out)
+	if !strings.Contains(out, `"app_name":"content/writer"`) {
+		t.Fatalf("列表应含 content/writer: %s", out)
 	}
 	// 列表绝不回明文或哈希。
 	if strings.Contains(out, created.Key) {
 		t.Fatalf("列表泄漏明文 key: %s", out)
 	}
 
-	resp, _ = g.adminDo("PATCH", "/admin/api/vkeys/enabled", map[string]any{"app_name": "writer", "enabled": false})
+	// 原地轮换：旧 key 立刻失效，新 key 可认证。
+	resp, out = g.adminDo("POST", "/admin/api/vkeys/rotate", map[string]any{"app_name": "content/writer"})
 	if resp.StatusCode != 200 {
-		t.Fatal("禁用失败")
+		t.Fatalf("轮换失败: %d %s", resp.StatusCode, out)
+	}
+	var rotated struct {
+		Key string `json:"key"`
+	}
+	_ = json.Unmarshal([]byte(out), &rotated)
+	if rotated.Key == "" || rotated.Key == created.Key {
+		t.Fatalf("轮换应产生新 key: %s", out)
 	}
 	if _, err := g.st.FindVKeyByHash(g.t.Context(), store.HashVKey(created.Key)); err == nil {
-		t.Fatal("禁用后应不可认证")
+		t.Fatal("轮换后旧 key 应不可认证")
+	}
+	if _, err := g.st.FindVKeyByHash(g.t.Context(), store.HashVKey(rotated.Key)); err != nil {
+		t.Fatalf("轮换后新 key 应可认证: %v", err)
 	}
 
-	resp, _ = g.adminDo("DELETE", "/admin/api/vkeys?app=writer", nil)
+	resp, _ = g.adminDo("DELETE", "/admin/api/vkeys?app=content/writer", nil)
 	if resp.StatusCode != 200 {
 		t.Fatal("删除失败")
 	}
@@ -220,7 +235,7 @@ func TestAdminStatsAndUsage(t *testing.T) {
 		t.Fatalf("stats 异常: %d %s", resp.StatusCode, out)
 	}
 	resp, out = g.adminDo("GET", "/admin/api/usage?by=vkey", nil)
-	if !strings.Contains(out, `"label":"stats-app"`) {
+	if !strings.Contains(out, `"label":"default/stats-app"`) {
 		t.Fatalf("usage 按应用聚合异常: %s", out)
 	}
 	resp, out = g.adminDo("GET", "/admin/api/usage?by=provider", nil)

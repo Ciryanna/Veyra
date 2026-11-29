@@ -87,11 +87,11 @@ func printUsage(w io.Writer) {
   veyra model list|enable|disable|remove
   veyra route add --name N [--kind K] [--strategy priority|weighted] [--desc D] --target P/M[:prio[:weight]]
   veyra route list|enable|disable|remove
-  veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly] [--allow R1,R2]
+  veyra team add --name N [--desc D] [--budget-usd F] [--budget-period daily|weekly|monthly|total] [--allow R1,R2]
   veyra team list|remove
-  veyra vkey add --app A [--team T] [--purpose P] [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
-  veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
-  veyra vkey list [--team T] | enable|disable|remove
+  veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
+  veyra vkey budget --app T/A [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
+  veyra vkey list [--team T] | rotate|remove
   veyra usage [--by team|vkey|provider] [--team T] [--since 24h|7d|30d] [--export FILE|-]
   veyra crypto migrate`)
 }
@@ -460,33 +460,40 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 
 func runVKey(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("vkey 需要子命令: add|limit|list|enable|disable|remove")
+		return fmt.Errorf("vkey 需要子命令: add|budget|list|rotate|remove")
 	}
 	switch args[0] {
 	case "add":
 		fs := flag.NewFlagSet("vkey add", flag.ContinueOnError)
-		app := fs.String("app", "", "应用/Key 名称（如 prod、test 或 qa-bot）")
-		team := fs.String("team", "", "所属团队名（可选；同团队内 Key 名唯一）")
+		team := fs.String("team", "", "所属团队名（必填，不允许孤立 Key）")
+		app := fs.String("app", "", "团队内 Key 名称（如 prod、test）")
 		purpose := fs.String("purpose", "", "细分用途标签（如 生产、测试、开发）")
-		budgetUSD := fs.Float64("budget-usd", 0, "周期预算上限（美元，0=不限）")
-		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
-		rpm := fs.Int("rpm", 0, "每分钟请求上限（0=不限）")
+		bDaily := fs.Float64("budget-daily", 0, "每日预算上限（美元，0=不限）")
+		bWeekly := fs.Float64("budget-weekly", 0, "每周预算上限（美元，0=不限）")
+		bMonthly := fs.Float64("budget-monthly", 0, "每月预算上限（美元，0=不限）")
+		bTotal := fs.Float64("budget-total", 0, "累计预算上限（美元，0=不限）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		if strings.TrimSpace(*team) == "" {
+			return fmt.Errorf("--team 必填（虚拟 Key 必须归属一个团队）")
 		}
 		if strings.TrimSpace(*app) == "" {
 			return fmt.Errorf("--app 必填")
 		}
-		if *budgetUSD < 0 || *rpm < 0 {
-			return fmt.Errorf("--budget-usd 与 --rpm 不能为负数")
+		if *bDaily < 0 || *bWeekly < 0 || *bMonthly < 0 || *bTotal < 0 {
+			return fmt.Errorf("预算上限不能为负数")
 		}
 		key, v, err := st.CreateVKeyWithOptions(ctx, store.CreateVKeyInput{
-			TeamName:     *team,
-			Label:        *app,
-			Purpose:      *purpose,
-			BudgetNano:   store.USDToNano(*budgetUSD),
-			BudgetPeriod: *budgetPeriod,
-			RPMLimit:     *rpm,
+			TeamName: *team,
+			Label:    *app,
+			Purpose:  *purpose,
+			Budgets: store.VKeyBudgets{
+				DailyNano:   store.USDToNano(*bDaily),
+				WeeklyNano:  store.USDToNano(*bWeekly),
+				MonthlyNano: store.USDToNano(*bMonthly),
+				TotalNano:   store.USDToNano(*bTotal),
+			},
 		})
 		if err != nil {
 			return err
@@ -494,22 +501,33 @@ func runVKey(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		fmt.Fprintf(stdout, "app=%s\nvkey=%s\n（明文仅显示这一次，请妥善保存）\n", v.AppName, key)
 		return nil
 
-	case "limit":
-		fs := flag.NewFlagSet("vkey limit", flag.ContinueOnError)
-		app := fs.String("app", "", "应用名")
-		budgetUSD := fs.Float64("budget-usd", 0, "周期预算上限（美元，0=不限）")
-		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
-		rpm := fs.Int("rpm", 0, "每分钟请求上限（0=不限）")
+	case "budget":
+		fs := flag.NewFlagSet("vkey budget", flag.ContinueOnError)
+		app := fs.String("app", "", "完整 Key 标识（<team>/<label>）")
+		bDaily := fs.Float64("budget-daily", 0, "每日预算上限（美元，0=不限）")
+		bWeekly := fs.Float64("budget-weekly", 0, "每周预算上限（美元，0=不限）")
+		bMonthly := fs.Float64("budget-monthly", 0, "每月预算上限（美元，0=不限）")
+		bTotal := fs.Float64("budget-total", 0, "累计预算上限（美元，0=不限）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if strings.TrimSpace(*app) == "" {
 			return fmt.Errorf("--app 必填")
 		}
-		if err := st.UpdateVKeyLimits(ctx, *app, store.USDToNano(*budgetUSD), *budgetPeriod, *rpm); err != nil {
+		if *bDaily < 0 || *bWeekly < 0 || *bMonthly < 0 || *bTotal < 0 {
+			return fmt.Errorf("预算上限不能为负数")
+		}
+		b := store.VKeyBudgets{
+			DailyNano:   store.USDToNano(*bDaily),
+			WeeklyNano:  store.USDToNano(*bWeekly),
+			MonthlyNano: store.USDToNano(*bMonthly),
+			TotalNano:   store.USDToNano(*bTotal),
+		}
+		if err := st.UpdateVKeyBudgets(ctx, *app, b); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "已更新 %s 限额: budget=$%.4f (%s), rpm=%d\n", *app, *budgetUSD, *budgetPeriod, *rpm)
+		fmt.Fprintf(stdout, "已更新 %s 预算: daily=$%.4f, weekly=$%.4f, monthly=$%.4f, total=$%.4f\n",
+			*app, *bDaily, *bWeekly, *bMonthly, *bTotal)
 		return nil
 
 	case "list":
@@ -523,27 +541,32 @@ func runVKey(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "APP\tTEAM\tPURPOSE\tPREFIX\tENABLED\tBUDGET($)\tPERIOD\tRPM")
+		fmt.Fprintln(tw, "APP\tTEAM\tPURPOSE\tPREFIX\tDAILY($)\tWEEKLY($)\tMONTHLY($)\tTOTAL($)")
 		for _, v := range vs {
-			tName := v.TeamName
-			if tName == "" {
-				tName = "-"
-			}
 			pur := v.Purpose
 			if pur == "" {
 				pur = "-"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%.4f\t%s\t%d\n",
-				v.AppName, tName, pur, v.KeyPrefix, v.Enabled, store.NanoToUSD(v.BudgetNano), v.BudgetPeriod, v.RPMLimit)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%.4f\t%.4f\t%.4f\t%.4f\n",
+				v.AppName, v.TeamName, pur, v.KeyPrefix,
+				store.NanoToUSD(v.Budgets.DailyNano),
+				store.NanoToUSD(v.Budgets.WeeklyNano),
+				store.NanoToUSD(v.Budgets.MonthlyNano),
+				store.NanoToUSD(v.Budgets.TotalNano))
 		}
 		return tw.Flush()
 
-	case "enable", "disable":
-		app, err := parseTargetArg("vkey "+args[0], "app", args[1:])
+	case "rotate":
+		app, err := parseTargetArg("vkey rotate", "app", args[1:])
 		if err != nil {
-			return fmt.Errorf("用法: veyra vkey %s <app> 或 --app <app>", args[0])
+			return fmt.Errorf("用法: veyra vkey rotate <team/name> 或 --app <team/name>")
 		}
-		return st.SetVKeyEnabled(ctx, app, args[0] == "enable")
+		key, v, err := st.RotateVKey(ctx, app)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已轮换 %s（旧密钥立即失效）\nvkey=%s\n（明文仅显示这一次，请妥善保存）\n", v.AppName, key)
+		return nil
 
 	case "remove":
 		app, err := parseTargetArg("vkey remove", "app", args[1:])

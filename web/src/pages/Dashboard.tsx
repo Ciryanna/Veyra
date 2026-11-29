@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   api,
   downloadUsageCSV,
-  UNGROUPED_TEAM,
   type Stats,
   type TeamRow,
   type UsageRow,
@@ -125,18 +124,13 @@ export default function Dashboard({
 
   function handleRowDrilldown(label: string) {
     if (by !== 'team') return
-    handleSelectTeam(label === '未分组' ? UNGROUPED_TEAM : label)
+    handleSelectTeam(label)
   }
 
   const errorRate =
     stats && stats.requests > 0 ? ((stats.errors / stats.requests) * 100).toFixed(1) + '%' : '—'
 
-  const activeTeamLabel =
-    teamFilter === ''
-      ? '全部团队'
-      : teamFilter === UNGROUPED_TEAM
-        ? '未分组'
-        : teamFilter
+  const activeTeamLabel = teamFilter === '' ? '全部团队' : teamFilter
 
   const distribution = useMemo(() => {
     const sorted = [...rows]
@@ -219,7 +213,6 @@ export default function Dashboard({
                   团队：{t.name}
                 </option>
               ))}
-              <option value={UNGROUPED_TEAM}>未分组</option>
             </Select>
           </div>
           <Segmented value={win} options={WINDOWS} onChange={setWin} />
