@@ -38,8 +38,7 @@ type VKey struct {
 	AppName           string      // 规范唯一标识："<team>/<label>"
 	TeamID            int64       // 必填：所属团队 ID
 	TeamName          string      // 必填：所属团队名
-	TeamBudgetNano    int64       // 所属团队共享预算上限（nanoUSD）；0 = 不限
-	TeamBudgetPeriod  string      // 所属团队预算周期
+	TeamBudgets       VKeyBudgets // 所属团队四维共享预算上限（每日/每周/每月/累计，nanoUSD；0 = 不限）
 	TeamAllowedModels []string    // 所属团队允许访问的路由/模型规则；空 = 不限
 	Label             string      // 团队内短名（如 prod / test）
 	Purpose           string      // 细分用途标签（如 生产 / 测试 / 开发）
@@ -159,8 +158,7 @@ func (s *Store) CreateVKeyWithOptions(ctx context.Context, in CreateVKeyInput) (
 		AppName:           appName,
 		TeamID:            team.ID,
 		TeamName:          team.Name,
-		TeamBudgetNano:    team.BudgetNano,
-		TeamBudgetPeriod:  team.BudgetPeriod,
+		TeamBudgets:       team.Budgets,
 		TeamAllowedModels: team.AllowedModels,
 		Label:             label,
 		Purpose:           purpose,
@@ -376,7 +374,8 @@ func (s *Store) FindVKeyByHash(ctx context.Context, keyHash string) (VKey, error
 	err := s.q.QueryRowContext(ctx, `
 		SELECT v.id, v.app_name,
 			COALESCE(v.team_id, 0), COALESCE(t.name, ''),
-			COALESCE(t.budget_nano, 0), COALESCE(t.budget_period, 'monthly'),
+			COALESCE(t.budget_daily_nano, 0), COALESCE(t.budget_weekly_nano, 0),
+			COALESCE(t.budget_monthly_nano, 0), COALESCE(t.budget_total_nano, 0),
 			COALESCE(t.allowed_models, ''),
 			v.label, v.purpose,
 			v.key_hash, v.key_prefix, v.enabled,
@@ -386,7 +385,9 @@ func (s *Store) FindVKeyByHash(ctx context.Context, keyHash string) (VKey, error
 		LEFT JOIN teams t ON t.id = v.team_id
 		WHERE v.key_hash = ? AND v.enabled = 1`, keyHash,
 	).Scan(&v.ID, &v.AppName,
-		&v.TeamID, &v.TeamName, &v.TeamBudgetNano, &v.TeamBudgetPeriod,
+		&v.TeamID, &v.TeamName,
+		&v.TeamBudgets.DailyNano, &v.TeamBudgets.WeeklyNano,
+		&v.TeamBudgets.MonthlyNano, &v.TeamBudgets.TotalNano,
 		&allowedRaw,
 		&v.Label, &v.Purpose,
 		&v.KeyHash, &v.KeyPrefix, &v.Enabled,
@@ -427,7 +428,8 @@ func (s *Store) ListVKeysByTeam(ctx context.Context, teamFilter string) ([]VKey,
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT v.id, v.app_name,
 			COALESCE(v.team_id, 0), COALESCE(t.name, ''),
-			COALESCE(t.budget_nano, 0), COALESCE(t.budget_period, 'monthly'),
+			COALESCE(t.budget_daily_nano, 0), COALESCE(t.budget_weekly_nano, 0),
+			COALESCE(t.budget_monthly_nano, 0), COALESCE(t.budget_total_nano, 0),
 			v.label, v.purpose,
 			v.key_hash, v.key_prefix, v.enabled,
 			v.budget_daily_nano, v.budget_weekly_nano, v.budget_monthly_nano, v.budget_total_nano,
@@ -443,7 +445,9 @@ func (s *Store) ListVKeysByTeam(ctx context.Context, teamFilter string) ([]VKey,
 	for rows.Next() {
 		var v VKey
 		if err := rows.Scan(&v.ID, &v.AppName,
-			&v.TeamID, &v.TeamName, &v.TeamBudgetNano, &v.TeamBudgetPeriod,
+			&v.TeamID, &v.TeamName,
+			&v.TeamBudgets.DailyNano, &v.TeamBudgets.WeeklyNano,
+			&v.TeamBudgets.MonthlyNano, &v.TeamBudgets.TotalNano,
 			&v.Label, &v.Purpose,
 			&v.KeyHash, &v.KeyPrefix, &v.Enabled,
 			&v.Budgets.DailyNano, &v.Budgets.WeeklyNano, &v.Budgets.MonthlyNano, &v.Budgets.TotalNano,

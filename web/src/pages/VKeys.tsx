@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import QRCode from 'qrcode'
 import {
   api,
-  type BudgetPeriod,
+  type AdminTeamPortalActionResp,
   type ModelRow,
   type ProviderRow,
   type RouteRow,
@@ -18,6 +19,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconShield,
 } from '../components/icons'
 import {
   Alert,
@@ -34,14 +36,24 @@ import {
 } from '../components/ui'
 import { cn, fmtTime, fmtUSD } from '../lib/utils'
 
-const PERIOD_LABELS: Record<BudgetPeriod, string> = {
-  daily: '每日',
-  weekly: '每周',
-  monthly: '每月',
-  total: '累计',
+const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+
+interface TeamBudgetItem {
+  key: 'daily' | 'weekly' | 'monthly' | 'total'
+  label: string
+  spent: number
+  cap: number
 }
 
-const PURPOSE_PRESETS = ['生产', '测试', '开发', '预发']
+function getTeamBudgetItems(t: TeamRow): TeamBudgetItem[] {
+  const all: TeamBudgetItem[] = [
+    { key: 'daily', label: '每日', spent: t.spent_daily_usd, cap: t.budget_daily_usd },
+    { key: 'weekly', label: '每周', spent: t.spent_weekly_usd, cap: t.budget_weekly_usd },
+    { key: 'monthly', label: '每月', spent: t.spent_monthly_usd, cap: t.budget_monthly_usd },
+    { key: 'total', label: '累计', spent: t.spent_total_usd, cap: t.budget_total_usd },
+  ]
+  return all.filter((it) => it.cap > 0)
+}
 
 function purposeTone(purpose: string): BadgeTone {
   const p = purpose.toLowerCase()
@@ -64,6 +76,14 @@ function formatKeyBudgets(v: VKeyRow): Array<{ label: string; amount: string }> 
   if (v.budget_monthly_usd > 0) out.push({ label: '月', amount: fmtUSD(v.budget_monthly_usd) })
   if (v.budget_total_usd > 0) out.push({ label: '总', amount: fmtUSD(v.budget_total_usd) })
   return out
+}
+
+function formatSecretGroups(secret: string): string {
+  return secret
+    .replace(/\s+/g, '')
+    .toUpperCase()
+    .replace(/(.{4})/g, '$1 ')
+    .trim()
 }
 
 export default function VKeys({
@@ -91,11 +111,24 @@ export default function VKeys({
   const [editingTeam, setEditingTeam] = useState<TeamRow | null>(null)
   const [teamName, setTeamName] = useState('')
   const [teamDesc, setTeamDesc] = useState('')
-  const [teamBudget, setTeamBudget] = useState('')
-  const [teamPeriod, setTeamPeriod] = useState<BudgetPeriod>('monthly')
+  const [tDaily, setTDaily] = useState('')
+  const [tWeekly, setTWeekly] = useState('')
+  const [tMonthly, setTMonthly] = useState('')
+  const [tTotal, setTTotal] = useState('')
   const [teamAllowed, setTeamAllowed] = useState<string[]>([])
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
+  const [portalBusy, setPortalBusy] = useState(false)
+  const [portalIssued, setPortalIssued] = useState<{
+    teamName: string
+    kind: 'enable' | 'reset_password' | 'reset_totp'
+    password?: string
+    totpSecret?: string
+    otpauthURI?: string
+  } | null>(null)
+  const [portalQRDataUrl, setPortalQRDataUrl] = useState('')
+  const [portalPwdCopied, setPortalPwdCopied] = useState(false)
+  const [portalSecretCopied, setPortalSecretCopied] = useState(false)
 
   // 右侧抽屉：签发虚拟 Key（必须归属团队，四维预算可单项或组合填）
   const [createOpen, setCreateOpen] = useState(false)
@@ -169,6 +202,137 @@ export default function VKeys({
     [rows, editKeyApp],
   )
 
+  const liveEditingTeam = useMemo(
+    () => (editingTeam ? (teams.find((t) => t.id === editingTeam.id) ?? editingTeam) : null),
+    [teams, editingTeam],
+  )
+
+  useEffect(() => {
+    const uri = portalIssued?.otpauthURI
+    if (!uri) {
+      setPortalQRDataUrl('')
+      return
+    }
+    let cancelled = false
+    QRCode.toDataURL(uri, {
+      width: 204,
+      margin: 2,
+      color: { dark: '#1C1C21', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setPortalQRDataUrl(url)
+      })
+      .catch(() => {
+        if (!cancelled) setPortalQRDataUrl('')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [portalIssued?.otpauthURI])
+
+  async function portalEnable(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/enable', {
+        team_name: teamNameTarget,
+      })
+      setPortalIssued({
+        teamName: teamNameTarget,
+        kind: 'enable',
+        password: res.password ?? '',
+        totpSecret: res.totp_secret ?? '',
+        otpauthURI: res.otpauth_uri ?? '',
+      })
+      setPortalPwdCopied(false)
+      setPortalSecretCopied(false)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalResetPassword(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>(
+        'POST',
+        '/admin/api/teams/portal/reset-password',
+        { team_name: teamNameTarget },
+      )
+      setPortalIssued({
+        teamName: teamNameTarget,
+        kind: 'reset_password',
+        password: res.password ?? '',
+      })
+      setPortalPwdCopied(false)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalResetTOTP(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/reset-totp', {
+        team_name: teamNameTarget,
+      })
+      setPortalIssued({
+        teamName: teamNameTarget,
+        kind: 'reset_totp',
+        totpSecret: res.totp_secret ?? '',
+        otpauthURI: res.otpauth_uri ?? '',
+      })
+      setPortalSecretCopied(false)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalToggleEnabled(teamNameTarget: string, enabled: boolean) {
+    setPortalBusy(true)
+    try {
+      await api<AdminTeamPortalActionResp>('PATCH', '/admin/api/teams/portal/enabled', {
+        team_name: teamNameTarget,
+        enabled,
+      })
+      onNotify(
+        enabled
+          ? `已启用 ${teamNameTarget} 的公网门户登录`
+          : `已停用 ${teamNameTarget} 的公网门户并踢下线全部会话`,
+      )
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalRevokeSessions(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>(
+        'POST',
+        '/admin/api/teams/portal/revoke-sessions',
+        { team_name: teamNameTarget },
+      )
+      onNotify(`已吊销 ${teamNameTarget} 的 ${res.revoked ?? 0} 个活跃会话`)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
   function closeAllDrawers() {
     setTeamDrawerOpen(false)
     setCreateOpen(false)
@@ -182,8 +346,10 @@ export default function VKeys({
     setEditingTeam(null)
     setTeamName('')
     setTeamDesc('')
-    setTeamBudget('')
-    setTeamPeriod('monthly')
+    setTDaily('')
+    setTWeekly('')
+    setTMonthly('')
+    setTTotal('')
     setTeamAllowed([])
     setTeamErr('')
     setTeamDrawerOpen(true)
@@ -194,8 +360,10 @@ export default function VKeys({
     setEditingTeam(t)
     setTeamName(t.name)
     setTeamDesc(t.description)
-    setTeamBudget(t.budget_usd > 0 ? String(t.budget_usd) : '')
-    setTeamPeriod(t.budget_period || 'monthly')
+    setTDaily(t.budget_daily_usd > 0 ? String(t.budget_daily_usd) : '')
+    setTWeekly(t.budget_weekly_usd > 0 ? String(t.budget_weekly_usd) : '')
+    setTMonthly(t.budget_monthly_usd > 0 ? String(t.budget_monthly_usd) : '')
+    setTTotal(t.budget_total_usd > 0 ? String(t.budget_total_usd) : '')
     setTeamAllowed(t.allowed_models ?? [])
     setTeamErr('')
     setTeamDrawerOpen(true)
@@ -214,9 +382,12 @@ export default function VKeys({
       setTeamErr('团队名称必填')
       return
     }
-    const b = parseNonNegNumber(teamBudget)
-    if (b === null) {
-      setTeamErr('共享预算需为非负数字（美元）')
+    const d = parseNonNegNumber(tDaily)
+    const w = parseNonNegNumber(tWeekly)
+    const m = parseNonNegNumber(tMonthly)
+    const tot = parseNonNegNumber(tTotal)
+    if (d === null || w === null || m === null || tot === null) {
+      setTeamErr('团队共享预算各项均需为非负数字（美元）')
       return
     }
     setBusy(true)
@@ -225,8 +396,10 @@ export default function VKeys({
         name: editingTeam ? editingTeam.name : trimmed,
         new_name: editingTeam && editingTeam.name !== trimmed ? trimmed : '',
         description: teamDesc.trim(),
-        budget_usd: b,
-        budget_period: teamPeriod,
+        budget_daily_usd: d,
+        budget_weekly_usd: w,
+        budget_monthly_usd: m,
+        budget_total_usd: tot,
         allowed_models: teamAllowed,
       })
       if (editingTeam && selectedTeam === editingTeam.name) {
@@ -551,14 +724,7 @@ export default function VKeys({
             {teams.map((t) => {
               const isEditingThis = teamDrawerOpen && editingTeam?.name === t.name
               const isFilteringThis = selectedTeam === t.name
-              const hasBudget = t.budget_usd > 0
-              const pct = hasBudget ? Math.min((t.spent_usd / t.budget_usd) * 100, 100) : 0
-              const barColor =
-                pct >= 100
-                  ? 'var(--e-danger)'
-                  : pct >= 80
-                    ? 'var(--e-warning)'
-                    : 'var(--e-primary)'
+              const budgetItems = getTeamBudgetItems(t)
 
               return (
                 <Card
@@ -593,9 +759,16 @@ export default function VKeys({
                           {t.description || '点击展开右侧抽屉编辑预算与模型范围'}
                         </p>
                       </div>
-                      <Badge tone={isEditingThis ? 'primary' : 'outline'}>
-                        {t.key_count} Key
-                      </Badge>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {t.portal?.configured && (
+                          <Badge tone={t.portal.enabled ? 'success' : 'destructive'}>
+                            {t.portal.enabled ? '门户已启用' : '门户停用'}
+                          </Badge>
+                        )}
+                        <Badge tone={isEditingThis ? 'primary' : 'outline'}>
+                          {t.key_count} Key
+                        </Badge>
+                      </div>
                     </div>
 
                     <div className="mt-2.5 flex flex-wrap items-center gap-1">
@@ -615,26 +788,42 @@ export default function VKeys({
                       )}
                     </div>
 
-                    <div className="mt-3">
-                      <div className="flex items-center justify-between text-[12px]">
-                        <span className="text-[var(--e-muted)]">
-                          {PERIOD_LABELS[t.budget_period] ?? t.budget_period}共享预算
-                        </span>
-                        <span className="font-mono text-[var(--e-text)]">
-                          {hasBudget
-                            ? `${t.spent_usd > 0 ? fmtUSD(t.spent_usd) : '$0'} / ${fmtUSD(t.budget_usd)}`
-                            : t.spent_usd > 0
-                              ? `已用 ${fmtUSD(t.spent_usd)} · 不限`
+                    <div className="mt-3 flex flex-col gap-2">
+                      {budgetItems.length === 0 ? (
+                        <div className="flex items-center justify-between text-[12px]">
+                          <span className="text-[var(--e-muted)]">团队共享预算</span>
+                          <span className="font-mono text-[var(--e-text)]">
+                            {t.spent_total_usd > 0
+                              ? `累计已用 ${fmtUSD(t.spent_total_usd)} · 不限`
                               : '不限'}
-                        </span>
-                      </div>
-                      {hasBudget && (
-                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
-                          <div
-                            className="h-full rounded-full"
-                            style={{ width: `${pct}%`, backgroundColor: barColor }}
-                          />
+                          </span>
                         </div>
+                      ) : (
+                        budgetItems.map((it) => {
+                          const pct = Math.min((it.spent / it.cap) * 100, 100)
+                          const barColor =
+                            pct >= 100
+                              ? 'var(--e-danger)'
+                              : pct >= 80
+                                ? 'var(--e-warning)'
+                                : 'var(--e-primary)'
+                          return (
+                            <div key={it.key}>
+                              <div className="flex items-center justify-between text-[12px]">
+                                <span className="text-[var(--e-muted)]">{it.label}预算</span>
+                                <span className="font-mono text-[var(--e-text)]">
+                                  {it.spent > 0 ? fmtUSD(it.spent) : '$0'} / {fmtUSD(it.cap)}
+                                </span>
+                              </div>
+                              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
+                                <div
+                                  className="h-full rounded-full"
+                                  style={{ width: `${pct}%`, backgroundColor: barColor }}
+                                />
+                              </div>
+                            </div>
+                          )
+                        })
                       )}
                     </div>
                   </div>
@@ -884,25 +1073,50 @@ export default function VKeys({
               />
             </Field>
           </div>
-          <Field label="团队共享预算（USD）" hint="0 或留空 = 不限；超额返回 402">
-            <Input
-              value={teamBudget}
-              placeholder="50.00"
-              inputMode="decimal"
-              onChange={(e) => setTeamBudget(e.target.value)}
-            />
-          </Field>
-          <Field label="预算周期">
-            <Select
-              value={teamPeriod}
-              onChange={(e) => setTeamPeriod(e.target.value as BudgetPeriod)}
-            >
-              <option value="daily">每日（UTC 零点重置）</option>
-              <option value="weekly">每周（UTC 周一重置）</option>
-              <option value="monthly">每月（UTC 月初重置）</option>
-              <option value="total">累计总额</option>
-            </Select>
-          </Field>
+          <div className="sm:col-span-2">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-[var(--e-text)]">
+                团队共享预算上限（USD）
+              </span>
+              <span className="text-[11.5px] text-[var(--e-muted)]">
+                留空或 0 = 不限；四项可任意组合同时生效
+              </span>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="每日上限" hint="UTC 零点重置">
+                <Input
+                  value={tDaily}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTDaily(e.target.value)}
+                />
+              </Field>
+              <Field label="每周上限" hint="UTC 周一零点重置">
+                <Input
+                  value={tWeekly}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTWeekly(e.target.value)}
+                />
+              </Field>
+              <Field label="每月上限" hint="UTC 每月 1 日重置">
+                <Input
+                  value={tMonthly}
+                  placeholder="50.00"
+                  inputMode="decimal"
+                  onChange={(e) => setTMonthly(e.target.value)}
+                />
+              </Field>
+              <Field label="累计上限" hint="历史总消费硬上限">
+                <Input
+                  value={tTotal}
+                  placeholder="不限"
+                  inputMode="decimal"
+                  onChange={(e) => setTTotal(e.target.value)}
+                />
+              </Field>
+            </div>
+          </div>
 
           <div className="sm:col-span-2">
             <div className="flex items-center justify-between">
@@ -1011,6 +1225,107 @@ export default function VKeys({
               )}
             </div>
           </div>
+
+          {liveEditingTeam && (
+            <div className="sm:col-span-2">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--e-text)]">
+                  <IconShield size={14} className="text-[var(--e-primary)]" />
+                  <span>公网门户登录（团队名 + 密码 + OTP）</span>
+                </span>
+                {liveEditingTeam.portal?.configured && (
+                  <Badge tone={liveEditingTeam.portal.enabled ? 'success' : 'destructive'}>
+                    {liveEditingTeam.portal.enabled ? '已启用（强制 OTP）' : '已停用'}
+                  </Badge>
+                )}
+              </div>
+
+              <div className="mt-2 flex flex-col gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
+                {!liveEditingTeam.portal?.configured ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[12.5px] text-[var(--e-muted)]">
+                      开通后立即生成初始密码与 OTP 二维码，由你交付给团队负责人导入验证器；团队不可自行改密或解绑 OTP。
+                    </p>
+                    <Button
+                      size="sm"
+                      disabled={portalBusy}
+                      onClick={() => portalEnable(liveEditingTeam.name)}
+                    >
+                      <IconShield size={14} />
+                      <span>{portalBusy ? '开通中…' : '开通门户并生成密码与 OTP'}</span>
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-2 text-[12px]">
+                      <div>
+                        <span className="text-[var(--e-muted)]">登录团队名：</span>
+                        <span className="font-mono font-semibold text-[var(--e-text)]">
+                          {liveEditingTeam.name}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[var(--e-muted)]">活跃会话：</span>
+                        <span className="font-mono font-medium text-[var(--e-text)]">
+                          {liveEditingTeam.portal.active_sessions}
+                        </span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="text-[var(--e-muted)]">最近登录：</span>
+                        <span className="text-[var(--e-text)]">
+                          {liveEditingTeam.portal.last_login_at
+                            ? fmtTime(liveEditingTeam.portal.last_login_at)
+                            : '尚未登录'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--e-border)] pt-2.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() => portalResetPassword(liveEditingTeam.name)}
+                      >
+                        重置密码
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() => portalResetTOTP(liveEditingTeam.name)}
+                      >
+                        重置 OTP
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() =>
+                          portalToggleEnabled(
+                            liveEditingTeam.name,
+                            !liveEditingTeam.portal?.enabled,
+                          )
+                        }
+                      >
+                        {liveEditingTeam.portal.enabled ? '停用登录' : '恢复启用'}
+                      </Button>
+                      {liveEditingTeam.portal.active_sessions > 0 && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={portalBusy}
+                          onClick={() => portalRevokeSessions(liveEditingTeam.name)}
+                        >
+                          踢下线
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
         {teamErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{teamErr}</p>}
       </Drawer>
@@ -1295,6 +1610,109 @@ export default function VKeys({
         <p className="text-[13px] text-[var(--e-muted)]">
           原有团队归属、用途标签、预算上限与历史用量账单全部保留；新明文密钥生成后仅展示一次。
         </p>
+      </Dialog>
+
+      {/* 一次性门户凭据（密码与 OTP 二维码）交付弹窗 */}
+      <Dialog
+        open={Boolean(portalIssued)}
+        title={
+          portalIssued?.kind === 'reset_password'
+            ? '团队门户密码已重置'
+            : portalIssued?.kind === 'reset_totp'
+              ? '团队 OTP 密钥已重置'
+              : '团队公网门户已开通'
+        }
+        description="敏感凭据仅展示这一次，请通过安全渠道交付给该团队负责人（历史会话已全部吊销）。"
+        maxWidth="max-w-md"
+        onClose={() => setPortalIssued(null)}
+        footer={<Button onClick={() => setPortalIssued(null)}>我已交付保存</Button>}
+      >
+        {portalIssued && (
+          <div className="flex flex-col gap-3.5">
+            <div className="rounded-md border border-[var(--e-border)] bg-[var(--e-bg)] p-3 text-[13px]">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--e-muted)]">登录团队名</span>
+                <span className="font-mono font-semibold text-[var(--e-text)]">
+                  {portalIssued.teamName}
+                </span>
+              </div>
+              {portalIssued.password && (
+                <div className="mt-2 border-t border-[var(--e-border)] pt-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] text-[var(--e-muted)]">
+                      登录密码（仅显示一次）
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11.5px]"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(
+                          `团队名: ${portalIssued.teamName}\n密码: ${portalIssued.password}`,
+                        )
+                        setPortalPwdCopied(true)
+                        setTimeout(() => setPortalPwdCopied(false), 1800)
+                      }}
+                    >
+                      {portalPwdCopied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{portalPwdCopied ? '已复制' : '复制账号密码'}</span>
+                    </Button>
+                  </div>
+                  <div className="mt-1 font-mono text-[15px] font-bold tracking-wide text-[var(--e-primary)] select-all">
+                    {portalIssued.password}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {portalIssued.totpSecret && (
+              <div className="flex flex-col items-center gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
+                <div className="text-center text-[12px] text-[var(--e-muted)]">
+                  请团队负责人用 Google Authenticator / Apple 密码 / 1Password 扫描下方二维码
+                </div>
+                <div className="rounded-lg border border-[var(--e-border)] bg-white p-2">
+                  {portalQRDataUrl ? (
+                    <img
+                      src={portalQRDataUrl}
+                      alt="团队 OTP 二维码"
+                      width={188}
+                      height={188}
+                      className="block h-[188px] w-[188px]"
+                    />
+                  ) : (
+                    <div className="flex h-[188px] w-[188px] items-center justify-center text-[12px] text-neutral-500">
+                      二维码生成中…
+                    </div>
+                  )}
+                </div>
+                <div className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--e-muted)]">手动输入密钥（Base32）</div>
+                    <div className="break-all font-mono text-[12px] font-semibold leading-snug text-[var(--e-text)] select-all">
+                      {formatSecretGroups(portalIssued.totpSecret)}
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(portalIssued.totpSecret ?? '')
+                      setPortalSecretCopied(true)
+                      setTimeout(() => setPortalSecretCopied(false), 1800)
+                    }}
+                  >
+                    {portalSecretCopied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+                    <span>{portalSecretCopied ? '已复制' : '复制'}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <p className="text-[12px] text-[var(--e-muted)]">
+              公网门户登录强制校验「团队名 + 密码 + 6 位 OTP」，团队无法自行修改密码或重置 OTP。
+            </p>
+          </div>
+        )}
       </Dialog>
 
       {/* 删除团队确认弹窗 */}

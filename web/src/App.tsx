@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ApiError, clearToken, getToken, setToken } from './api'
+import { ApiError, clearToken, fetchSurface, getToken, setToken, type SurfaceInfo } from './api'
 import {
   IconChart,
   IconLock,
@@ -15,6 +15,7 @@ import { Alert, Button, Card, Field, Input, Toast } from './components/ui'
 import { VeyraLogo } from './components/VeyraLogo'
 import Dashboard from './pages/Dashboard'
 import Dimensions from './pages/Dimensions'
+import PortalApp from './pages/PortalApp'
 import Providers from './pages/Providers'
 import Routes from './pages/Routes'
 import VKeys from './pages/VKeys'
@@ -40,6 +41,8 @@ function readStoredTheme(): boolean {
 
 export default function App() {
   const [dark, setDark] = useState(readStoredTheme)
+  const [surface, setSurface] = useState<SurfaceInfo | null>(null)
+  const [portalPath, setPortalPath] = useState(() => window.location.pathname.startsWith('/portal'))
   const [token, setTok] = useState(() => getToken())
   const [authed, setAuthed] = useState(false)
   const [checking, setChecking] = useState(false)
@@ -50,6 +53,24 @@ export default function App() {
   const [toast, setToast] = useState('')
 
   useEffect(() => {
+    fetchSurface().then(setSurface)
+  }, [])
+
+  useEffect(() => {
+    const onPop = () => setPortalPath(window.location.pathname.startsWith('/portal'))
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
+  const switchSurface = useCallback((toPortal: boolean) => {
+    const next = toPortal ? '/portal' : '/'
+    if (window.location.pathname !== next) {
+      window.history.pushState({}, '', next)
+    }
+    setPortalPath(toPortal)
+  }, [])
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
     try {
       localStorage.setItem('veyra_theme', dark ? 'dark' : 'light')
@@ -58,8 +79,12 @@ export default function App() {
     }
   }, [dark])
 
-  // 已存令牌启动校验——仅挂载时执行一次，不依赖 token state。
+  const isPortalView =
+    surface?.mode === 'portal' || (surface?.mode === 'combined' && portalPath)
+
+  // 已存令牌启动校验——仅超管面挂载时执行一次，公网门户面绝不触碰 /admin/api/*。
   useEffect(() => {
+    if (!surface || isPortalView) return
     const saved = getToken()
     if (!saved) return
     fetch('/admin/api/stats', { headers: { Authorization: `Bearer ${saved}` } })
@@ -75,7 +100,7 @@ export default function App() {
       .catch(() => {
         /* 网关暂不可达：保留输入页 */
       })
-  }, [])
+  }, [surface, isPortalView])
 
   async function submitToken() {
     const trimmed = token.trim()
@@ -129,10 +154,36 @@ export default function App() {
     setFatal('')
   }
 
+  if (!surface) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--e-bg)] text-[14px] text-[var(--e-muted)]">
+        加载中…
+      </div>
+    )
+  }
+
+  if (isPortalView) {
+    return (
+      <PortalApp
+        surfaceMode={surface.mode === 'portal' ? 'portal' : 'combined'}
+        dark={dark}
+        setDark={setDark}
+        onSwitchToAdmin={surface.mode === 'combined' ? () => switchSurface(false) : undefined}
+      />
+    )
+  }
+
   if (!authed) {
     return (
       <div className="flex min-h-screen flex-col bg-[var(--e-bg)]">
-        <div className="flex justify-end px-6 py-4">
+        <div className="flex items-center justify-between px-6 py-4">
+          <div>
+            {surface.mode === 'combined' && (
+              <Button variant="ghost" size="sm" onClick={() => switchSurface(true)}>
+                前往团队门户（/portal）
+              </Button>
+            )}
+          </div>
           <Button variant="outline" size="sm" onClick={() => setDark(!dark)}>
             {dark ? <IconSun size={15} /> : <IconMoon size={15} />}
             <span>{dark ? '浅色主题' : '紫夜主题'}</span>

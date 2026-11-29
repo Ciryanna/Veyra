@@ -43,9 +43,16 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("model list 未包含 gemini/gemini-decision-1")
 	}
 
-	// team add/list + route add/list/disable/enable/remove
-	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25", "--budget-period", "weekly", "--allow", "free,gemini/*"), "alpha") {
-		t.Fatalf("team add 输出异常")
+	// team add/list (4D budgets) + team portal + route add/list/disable/enable/remove
+	teamAddOut := exec("team", "add", "--name", "alpha", "--desc", "测试组",
+		"--budget-daily", "5", "--budget-weekly", "25", "--budget-monthly", "80", "--budget-total", "200",
+		"--allow", "free,gemini/*")
+	if !strings.Contains(teamAddOut, "alpha") || !strings.Contains(teamAddOut, "weekly=$25.0000") {
+		t.Fatalf("team add 输出异常: %s", teamAddOut)
+	}
+	portalOut := exec("team", "portal", "enable", "--name", "alpha")
+	if !strings.Contains(portalOut, "TOTP密钥=") || !strings.Contains(portalOut, "otpauth://totp/") {
+		t.Fatalf("team portal enable 输出异常: %s", portalOut)
 	}
 	if !strings.Contains(exec("route", "add", "--name", "gem-route", "--kind", "gemini", "--strategy", "priority", "--target", "gemini/gemini-decision-1:1:1"), "gem-route") {
 		t.Fatalf("route add 输出异常")

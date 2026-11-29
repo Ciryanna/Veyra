@@ -25,15 +25,22 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		t.Fatal("未指定团队签发 Key 应当报错")
 	}
 
-	// 创建两个团队：alpha 与 beta（含 weekly 周期测试）
+	// 创建两个团队：alpha 与 beta（测试四维可组合预算）
 	alpha, err := st.UpsertTeam(ctx, store.Team{
-		Name: "alpha", Description: "核心产品", BudgetNano: store.USDToNano(20), BudgetPeriod: "monthly",
+		Name: "alpha", Description: "核心产品",
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(5),
+			WeeklyNano:  store.USDToNano(15),
+			MonthlyNano: store.USDToNano(20),
+			TotalNano:   store.USDToNano(100),
+		},
 	})
 	if err != nil {
 		t.Fatalf("创建 alpha 团队失败: %v", err)
 	}
 	if _, err := st.UpsertTeam(ctx, store.Team{
-		Name: "beta", Description: "实验研究", BudgetNano: store.USDToNano(5), BudgetPeriod: "weekly",
+		Name: "beta", Description: "实验研究",
+		Budgets: store.VKeyBudgets{WeeklyNano: store.USDToNano(5)},
 	}); err != nil {
 		t.Fatalf("创建 beta 团队失败: %v", err)
 	}
@@ -98,12 +105,15 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		t.Fatalf("alpha 下钻 Key 统计异常: %+v, err=%v", alphaKeys, err)
 	}
 
-	// 3. ListTeams 返回 Key 计数与当前周期已用成本
+	// 3. ListTeams 返回 Key 计数与当前四维周期已用成本
 	teams, err := st.ListTeams(ctx)
 	if err != nil || len(teams) != 2 {
 		t.Fatalf("ListTeams 异常: %+v, err=%v", teams, err)
 	}
-	if teams[0].Name != "alpha" || teams[0].KeyCount != 2 || teams[0].SpentNano != store.USDToNano(2.0) {
+	if teams[0].Name != "alpha" || teams[0].KeyCount != 2 ||
+		teams[0].Spent.DailyNano != store.USDToNano(2.0) ||
+		teams[0].Spent.MonthlyNano != store.USDToNano(2.0) ||
+		teams[0].Spent.TotalNano != store.USDToNano(2.0) {
 		t.Fatalf("alpha 团队统计不符: %+v", teams[0])
 	}
 

@@ -29,11 +29,12 @@ const (
 )
 
 type Config struct {
-	Env        string // "dev" | "prod"
-	ListenAddr string // HTTP 监听地址
-	DBPath     string // SQLite 文件路径
-	AdminToken string // 管理端令牌；空 = 不注册管理路由
-	Role       Role
+	Env             string // "dev" | "prod"
+	ListenAddr      string // HTTP 监听地址（公网转发面 + 团队门户；未配 AdminListenAddr 时兼载管理端）
+	AdminListenAddr string // 可选：内网/Tailscale 专属超管监听地址（如 100.x.y.z:8081）；设置后公网口不挂 /admin/*
+	DBPath          string // SQLite 文件路径
+	AdminToken      string // 管理端令牌；空 = 不注册管理路由
+	Role            Role
 
 	// EgressURL/EgressKey 仅 primary 模式使用：
 	// egress 节点的 Tailscale 地址（如 http://100.64.0.2:8080，不含 /v1）
@@ -55,11 +56,12 @@ type Config struct {
 // "带错误配置也能跑"会把问题推迟到最难排查的运行期。
 func LoadFromEnv() (Config, error) {
 	cfg := Config{
-		Env:         envOr("VEYRA_ENV", "prod"),
-		ListenAddr:  envOr("VEYRA_LISTEN", ":8080"),
-		DBPath:      envOr("VEYRA_DB", "veyra.db"),
-		AdminToken:  strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
-		Role:        Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
+		Env:             envOr("VEYRA_ENV", "prod"),
+		ListenAddr:      envOr("VEYRA_LISTEN", ":8080"),
+		AdminListenAddr: strings.TrimSpace(os.Getenv("VEYRA_ADMIN_LISTEN")),
+		DBPath:          envOr("VEYRA_DB", "veyra.db"),
+		AdminToken:      strings.TrimSpace(os.Getenv("VEYRA_ADMIN_TOKEN")),
+		Role:            Role(envOr("VEYRA_ROLE", string(RoleStandalone))),
 		EgressURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("VEYRA_EGRESS_URL")), "/"),
 		EgressKey:   strings.TrimSpace(os.Getenv("VEYRA_EGRESS_KEY")),
 		CBThreshold: 5,
@@ -107,6 +109,14 @@ func LoadFromEnv() (Config, error) {
 	// 非 primary 配了 egress 参数：大概率是复制粘贴出错，显式忽略会掩盖它。
 	if cfg.Role != RolePrimary && (cfg.EgressURL != "" || cfg.EgressKey != "") {
 		return Config{}, fmt.Errorf("VEYRA_EGRESS_URL/VEYRA_EGRESS_KEY 只在 VEYRA_ROLE=primary 时有效")
+	}
+	if cfg.AdminListenAddr != "" {
+		if cfg.AdminToken == "" {
+			return Config{}, fmt.Errorf("VEYRA_ADMIN_LISTEN 需要配合 VEYRA_ADMIN_TOKEN 使用")
+		}
+		if cfg.AdminListenAddr == cfg.ListenAddr {
+			return Config{}, fmt.Errorf("VEYRA_ADMIN_LISTEN 不能与 VEYRA_LISTEN 相同（%s）", cfg.ListenAddr)
+		}
 	}
 	return cfg, nil
 }

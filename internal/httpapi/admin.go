@@ -58,6 +58,12 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/api/teams", wrap(s.adminListTeams))
 	mux.HandleFunc("PUT /admin/api/teams", wrap(s.adminPutTeam))
 	mux.HandleFunc("DELETE /admin/api/teams", wrap(s.adminDeleteTeam))
+	mux.HandleFunc("POST /admin/api/teams/portal/enable", wrap(s.adminTeamPortalEnable))
+	mux.HandleFunc("POST /admin/api/teams/portal/reset-password", wrap(s.adminTeamPortalResetPassword))
+	mux.HandleFunc("POST /admin/api/teams/portal/reset-totp", wrap(s.adminTeamPortalResetTOTP))
+	mux.HandleFunc("PATCH /admin/api/teams/portal/enabled", wrap(s.adminTeamPortalSetEnabled))
+	mux.HandleFunc("POST /admin/api/teams/portal/revoke-sessions", wrap(s.adminTeamPortalRevokeSessions))
+	mux.HandleFunc("DELETE /admin/api/teams/portal", wrap(s.adminTeamPortalDelete))
 	mux.HandleFunc("GET /admin/api/vkeys", wrap(s.adminListVKeys))
 	mux.HandleFunc("POST /admin/api/vkeys", wrap(s.adminCreateVKey))
 	mux.HandleFunc("POST /admin/api/vkeys/rotate", wrap(s.adminRotateVKey))
@@ -410,10 +416,25 @@ func (s *Server) adminDeleteRoute(w http.ResponseWriter, r *http.Request) {
 
 // ---- teams ----
 
+func portalStatusPayload(ps store.TeamPortalStatus) map[string]any {
+	return map[string]any{
+		"configured":      ps.Configured,
+		"enabled":         ps.Enabled,
+		"totp_enabled":    ps.TOTPEnabled,
+		"active_sessions": ps.ActiveSessions,
+		"last_login_at":   ps.LastLoginAt,
+	}
+}
+
 func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 	teams, err := s.st.ListTeams(r.Context())
 	if err != nil {
 		s.writeAPIError(w, 500, "list_teams", err.Error())
+		return
+	}
+	portals, err := s.st.ListTeamPortalStatuses(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "list_team_portals", err.Error())
 		return
 	}
 	out := make([]map[string]any, len(teams))
@@ -422,18 +443,27 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 		if allowed == nil {
 			allowed = []string{}
 		}
+		ps := portals[t.ID]
+		bd, bw, bm, bt := vkeyBudgetFields(t.Budgets)
+		sd, sw, sm, st := vkeyBudgetFields(t.Spent)
 		out[i] = map[string]any{
-			"id":               t.ID,
-			"name":             t.Name,
-			"description":      t.Description,
-			"budget_usd":       store.NanoToUSD(t.BudgetNano),
-			"budget_period":    t.BudgetPeriod,
-			"allowed_models":   allowed,
-			"key_count":        t.KeyCount,
-			"active_key_count": t.ActiveKeyCount,
-			"spent_usd":        store.NanoToUSD(t.SpentNano),
-			"created_at":       t.CreatedAt,
-			"updated_at":       t.UpdatedAt,
+			"id":                 t.ID,
+			"name":               t.Name,
+			"description":        t.Description,
+			"budget_daily_usd":   bd,
+			"budget_weekly_usd":  bw,
+			"budget_monthly_usd": bm,
+			"budget_total_usd":   bt,
+			"spent_daily_usd":    sd,
+			"spent_weekly_usd":   sw,
+			"spent_monthly_usd":  sm,
+			"spent_total_usd":    st,
+			"allowed_models":     allowed,
+			"key_count":          t.KeyCount,
+			"active_key_count":   t.ActiveKeyCount,
+			"portal":             portalStatusPayload(ps),
+			"created_at":         t.CreatedAt,
+			"updated_at":         t.UpdatedAt,
 		}
 	}
 	writeJSON(w, 200, out)
@@ -441,12 +471,14 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string   `json:"name"`
-		NewName       string   `json:"new_name"`
-		Description   string   `json:"description"`
-		BudgetUSD     float64  `json:"budget_usd"`
-		BudgetPeriod  string   `json:"budget_period"`
-		AllowedModels []string `json:"allowed_models"`
+		Name             string   `json:"name"`
+		NewName          string   `json:"new_name"`
+		Description      string   `json:"description"`
+		BudgetDailyUSD   float64  `json:"budget_daily_usd"`
+		BudgetWeeklyUSD  float64  `json:"budget_weekly_usd"`
+		BudgetMonthlyUSD float64  `json:"budget_monthly_usd"`
+		BudgetTotalUSD   float64  `json:"budget_total_usd"`
+		AllowedModels    []string `json:"allowed_models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		s.writeAPIError(w, 400, "invalid_json", err.Error())
@@ -458,13 +490,8 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, 400, "missing_name", "name 必填")
 		return
 	}
-	if req.BudgetUSD < 0 {
-		s.writeAPIError(w, 400, "invalid_budget", "budget_usd 不能为负数")
-		return
-	}
-	period, err := store.NormalizeBudgetPeriod(req.BudgetPeriod)
-	if err != nil {
-		s.writeAPIError(w, 400, "invalid_budget_period", err.Error())
+	if req.BudgetDailyUSD < 0 || req.BudgetWeeklyUSD < 0 || req.BudgetMonthlyUSD < 0 || req.BudgetTotalUSD < 0 {
+		s.writeAPIError(w, 400, "invalid_budget", "团队预算上限不能为负数")
 		return
 	}
 	targetName := req.Name
@@ -477,10 +504,14 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 		targetName = renamed.Name
 	}
 	t, err := s.st.UpsertTeam(r.Context(), store.Team{
-		Name:          targetName,
-		Description:   req.Description,
-		BudgetNano:    store.USDToNano(req.BudgetUSD),
-		BudgetPeriod:  period,
+		Name:        targetName,
+		Description: req.Description,
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(req.BudgetDailyUSD),
+			WeeklyNano:  store.USDToNano(req.BudgetWeeklyUSD),
+			MonthlyNano: store.USDToNano(req.BudgetMonthlyUSD),
+			TotalNano:   store.USDToNano(req.BudgetTotalUSD),
+		},
 		AllowedModels: req.AllowedModels,
 	})
 	if err != nil {
@@ -491,14 +522,17 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 	if allowed == nil {
 		allowed = []string{}
 	}
+	bd, bw, bm, bt := vkeyBudgetFields(t.Budgets)
 	writeJSON(w, 200, map[string]any{
-		"id":             t.ID,
-		"name":           t.Name,
-		"description":    t.Description,
-		"budget_usd":     store.NanoToUSD(t.BudgetNano),
-		"budget_period":  t.BudgetPeriod,
-		"allowed_models": allowed,
-		"updated_at":     t.UpdatedAt,
+		"id":                 t.ID,
+		"name":               t.Name,
+		"description":        t.Description,
+		"budget_daily_usd":   bd,
+		"budget_weekly_usd":  bw,
+		"budget_monthly_usd": bm,
+		"budget_total_usd":   bt,
+		"allowed_models":     allowed,
+		"updated_at":         t.UpdatedAt,
 	})
 }
 
@@ -514,6 +548,168 @@ func (s *Server) adminDeleteTeam(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.writeAPIError(w, 404, "team_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) adminTeamPortalEnable(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamName string `json:"team_name"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
+		return
+	}
+	pwd, secret, st, err := s.st.EnableTeamPortal(r.Context(), req.TeamName, req.Password)
+	if err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_enable", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"team_name":   st.TeamName,
+		"password":    pwd,
+		"totp_secret": secret,
+		"otpauth_uri": store.BuildOTPAuthURI(portalTOTPIssuer, st.TeamName, secret),
+		"portal":      portalStatusPayload(st),
+	})
+}
+
+func (s *Server) adminTeamPortalResetPassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamName string `json:"team_name"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
+		return
+	}
+	pwd, st, err := s.st.ResetTeamPortalPassword(r.Context(), req.TeamName, req.Password)
+	if err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) || errors.Is(err, store.ErrPortalNotConfigured) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_reset_password", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"team_name": st.TeamName,
+		"password":  pwd,
+		"portal":    portalStatusPayload(st),
+	})
+}
+
+func (s *Server) adminTeamPortalResetTOTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamName string `json:"team_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
+		return
+	}
+	secret, st, err := s.st.ResetTeamPortalTOTP(r.Context(), req.TeamName)
+	if err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) || errors.Is(err, store.ErrPortalNotConfigured) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_reset_totp", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"team_name":   st.TeamName,
+		"totp_secret": secret,
+		"otpauth_uri": store.BuildOTPAuthURI(portalTOTPIssuer, st.TeamName, secret),
+		"portal":      portalStatusPayload(st),
+	})
+}
+
+func (s *Server) adminTeamPortalSetEnabled(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamName string `json:"team_name"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
+		return
+	}
+	st, err := s.st.SetTeamPortalEnabled(r.Context(), req.TeamName, req.Enabled)
+	if err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) || errors.Is(err, store.ErrPortalNotConfigured) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_set_enabled", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"team_name": st.TeamName,
+		"portal":    portalStatusPayload(st),
+	})
+}
+
+func (s *Server) adminTeamPortalRevokeSessions(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TeamName string `json:"team_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TeamName) == "" {
+		s.writeAPIError(w, 400, "missing_team", "team_name 必填")
+		return
+	}
+	revoked, err := s.st.RevokeTeamPortalSessions(r.Context(), req.TeamName)
+	if err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_revoke_sessions", err.Error())
+		return
+	}
+	st, _ := s.st.GetTeamPortalStatus(r.Context(), req.TeamName)
+	writeJSON(w, 200, map[string]any{
+		"revoked": revoked,
+		"portal":  portalStatusPayload(st),
+	})
+}
+
+func (s *Server) adminTeamPortalDelete(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		s.writeAPIError(w, 400, "missing_name", "name 查询参数必填")
+		return
+	}
+	if err := s.st.DeleteTeamPortal(r.Context(), name); err != nil {
+		code := 400
+		if errors.Is(err, store.ErrTeamNotFound) {
+			code = 404
+		}
+		s.writeAPIError(w, code, "portal_delete", err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

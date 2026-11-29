@@ -136,6 +136,25 @@ veyra provider add --name openai --base-url http://placeholder.invalid/v1 --api-
 
 改道规则：`region=overseas` 的 provider 在 primary 上自动改道经 egress 出国（所有协议端点都生效）；`domestic` 直连。模型互路由：应用只管请求 `openai/gpt-5` 或 `deepseek/deepseek-chat`，走国内还是出国由 provider 的 region 决定。成本在配置了价格的那一跳记录——egress 中转不重复计费，价格表配在你想看账的那台机器上即可。
 
+## 公网部署：双监听隔离与团队门户
+
+面向公网部署时，可通过 `VEYRA_ADMIN_LISTEN` 将**内网超管面**与**公网转发 + 团队门户面**物理拆开：
+
+```bash
+# 公网端口 (:8080)：只挂 LLM 代理端点（/v1/*、/v1beta/*）与团队门户（/ 与 /portal/api/*），/admin/api/* 直接 404
+# 内网 Tailscale 端口 (100.x.y.z:8081)：独享完整超管控制台与 /admin/api/*（沿用 VEYRA_ADMIN_TOKEN，脚本与 CLI 零改动）
+VEYRA_LISTEN=:8080 \
+VEYRA_ADMIN_LISTEN=100.64.0.10:8081 \
+VEYRA_ADMIN_TOKEN=<超管令牌> \
+VEYRA_CRYPTO_KEY=<静态加密主口令> \
+./veyra serve
+
+# 为团队开通公网门户登录（生成一次性初始密码与 TOTP 密钥/二维码，由超管交付团队扫码导入验证器）
+./veyra team portal enable --name main
+```
+
+团队负责人登录公网门户（强制手填团队名 + 密码 + 6 位 OTP，服务端 `HttpOnly` Cookie 会话；密码与 OTP 均只能由超管在内网后台或 CLI 重置）后，只能查看本团队用量、管理本团队虚拟 Key 及子预算、只读查看获准模型与超管登记的统计维度，无法访问 Providers、全局路由或其他团队数据。
+
 ## 成本核算
 
 - 价格单位为 **USD / 百万 token**（CLI/UI 的人类单位），存储为整数 nanoUSD/token（`$0.27/Mtok` → `270`），一次整数乘加即得成本，无浮点累计误差。
