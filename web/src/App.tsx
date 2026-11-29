@@ -12,6 +12,7 @@ import {
   IconUsers,
 } from './components/icons'
 import { Alert, Button, Card, CardContent, Field, Input, Toast } from './components/ui'
+import { VeyraLogo } from './components/VeyraLogo'
 import Dashboard from './pages/Dashboard'
 import Dimensions from './pages/Dimensions'
 import Providers from './pages/Providers'
@@ -143,9 +144,7 @@ export default function App() {
             <div className="h-1 bg-[var(--e-brand-deep)]" />
             <CardContent className="flex flex-col gap-5 p-6">
               <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-md bg-[var(--e-primary)] font-mono text-[15px] font-bold text-[var(--e-on-primary)]">
-                  V
-                </div>
+                <VeyraLogo size={40} />
                 <div>
                   <h1 className="text-[18px] font-semibold leading-tight text-[var(--e-brand-deep)]">
                     Veyra 控制台
@@ -192,9 +191,7 @@ export default function App() {
             onClick={() => setTab('dashboard')}
             className="flex items-center gap-2.5 rounded-md py-1 text-left"
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--e-primary)] font-mono text-[13px] font-bold text-[var(--e-on-primary)]">
-              V
-            </span>
+            <VeyraLogo size={32} />
             <div className="min-w-0">
               <div className="text-[15px] font-bold leading-tight tracking-tight text-[var(--e-brand-deep)]">
                 Veyra
@@ -264,9 +261,7 @@ export default function App() {
             onClick={() => setTab('dashboard')}
             className="flex items-center gap-2 text-left"
           >
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--e-primary)] font-mono text-[13px] font-bold text-[var(--e-on-primary)]">
-              V
-            </span>
+            <VeyraLogo size={28} />
             <span className="text-[16px] font-bold tracking-tight text-[var(--e-brand-deep)]">
               Veyra
             </span>
