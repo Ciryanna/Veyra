@@ -1,6 +1,6 @@
 // Package httpapi 是 Veyra 的 HTTP 层：对外暴露 OpenAI 兼容入口、
 // Anthropic Messages、Gemini 原生/Decisions、System One（Jev）入口与模型列表，
-// 以及可选的管理端 API 与内嵌 Web 控制台。
+// 以及可选的管理端 API、公网团队门户 API 与内嵌 Web 控制台。
 package httpapi
 
 import (
@@ -27,6 +27,10 @@ type Server struct {
 	adminToken  string
 	egressURL   string // 非空 = primary 模式：overseas provider 改道至此
 	egressKey   string
+
+	portalMu      sync.Mutex
+	portalEnrolls map[string]portalEnrollEntry
+	portalFails   map[string][]time.Time
 }
 
 // Options 是唯一构造入口。AdminToken 为空 = 不注册管理路由，
@@ -51,19 +55,18 @@ func New(opts Options) *Server {
 			RetryMax:     opts.RetryMax,
 			RetryBackoff: opts.RetryBackoff,
 		}),
-		cb:         provider.NewCircuitBreaker(opts.CBThreshold, opts.CBCooldown),
-		log:        opts.Log,
-		now:        time.Now,
-		adminToken: opts.AdminToken,
-		egressURL:  strings.TrimRight(opts.EgressURL, "/"),
-		egressKey:  opts.EgressKey,
+		cb:            provider.NewCircuitBreaker(opts.CBThreshold, opts.CBCooldown),
+		log:           opts.Log,
+		now:           time.Now,
+		adminToken:    opts.AdminToken,
+		egressURL:     strings.TrimRight(opts.EgressURL, "/"),
+		egressKey:     opts.EgressKey,
+		portalEnrolls: make(map[string]portalEnrollEntry),
+		portalFails:   make(map[string][]time.Time),
 	}
 }
 
-// Handler 装配全部路由。Go 1.22+ 的方法+路径模式直接挂在 ServeMux 上，
-// 不引第三方路由——自用网关的路由复杂度撑不起一个依赖。
-func (s *Server) Handler() http.Handler {
-	mux := http.NewServeMux()
+func (s *Server) registerGatewayRoutes(mux *http.ServeMux) {
 	infer := func(h http.HandlerFunc) http.HandlerFunc {
 		return s.vkeyAuth(s.vkeyGovernance(h))
 	}
@@ -77,10 +80,65 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1beta/models/{rest...}", infer(s.handleGemini))
 	mux.HandleFunc("GET /v1beta/models", s.vkeyAuth(s.handleGeminiModels))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+}
+
+func (s *Server) registerSurfaceEndpoint(mux *http.ServeMux, mode string, adminEnabled bool) {
+	mux.HandleFunc("GET /api/surface", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mode":          mode,
+			"admin_enabled": adminEnabled,
+		})
+	})
+}
+
+// Handler 装配单端口合设路由（未配置 VEYRA_ADMIN_LISTEN 时的默认/开发模式）：
+// 同时挂载网关转发面、公网团队门户（/portal 与 /portal/api/*）及可选超管控制台（/ 与 /admin/api/*）。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	s.registerGatewayRoutes(mux)
+	s.registerSurfaceEndpoint(mux, "combined", s.adminToken != "")
+	s.portalRoutes(mux)
 	if s.adminToken != "" {
 		s.adminRoutes(mux)
 		s.log.Info("管理端已启用", "routes", "/admin/api/*")
 	}
+	s.webRoutes(mux)
+	return s.withLogging(s.withRecover(mux))
+}
+
+func (s *Server) rejectPrefix(mux *http.ServeMux, prefix, msg string) {
+	h := func(w http.ResponseWriter, r *http.Request) {
+		s.writeAPIError(w, http.StatusNotFound, "not_found", msg)
+	}
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		mux.HandleFunc(m+" "+prefix, h)
+	}
+}
+
+// PublicHandler 装配公网监听面路由（配合 VEYRA_ADMIN_LISTEN 启用物理隔离）：
+// 仅挂载 LLM 转发面与团队门户（/ 与 /portal/api/*），彻底拒绝 /admin/api/*（404）。
+func (s *Server) PublicHandler() http.Handler {
+	mux := http.NewServeMux()
+	s.registerGatewayRoutes(mux)
+	s.registerSurfaceEndpoint(mux, "portal", false)
+	s.portalRoutes(mux)
+	// 显式拦截 /admin/api/* 返回 404 JSON，避免落入前端 SPA 兜底路由。
+	s.rejectPrefix(mux, "/admin/api/", "此监听端口未开放管理接口")
+	s.webRoutes(mux)
+	return s.withLogging(s.withRecover(mux))
+}
+
+// AdminHandler 装配内网/Tailscale 专属超管监听面路由（VEYRA_ADMIN_LISTEN）：
+// 仅挂载 /healthz、/admin/api/* 与超管 Web 控制台，不暴露 LLM 转发与公网团队门户接口。
+func (s *Server) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.registerSurfaceEndpoint(mux, "admin", s.adminToken != "")
+	if s.adminToken != "" {
+		s.adminRoutes(mux)
+		s.log.Info("独立内网管理面已启用", "routes", "/admin/api/*")
+	}
+	s.rejectPrefix(mux, "/portal/api/", "团队门户接口仅在公网端口提供")
 	s.webRoutes(mux)
 	return s.withLogging(s.withRecover(mux))
 }

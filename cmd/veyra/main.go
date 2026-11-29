@@ -91,6 +91,7 @@ func printUsage(w io.Writer) {
   veyra route list|enable|disable|remove
   veyra team add --name N [--desc D] [--budget-usd F] [--budget-period daily|weekly|monthly|total] [--allow R1,R2]
   veyra team list|remove
+  veyra team portal enable|reset-password|reset-totp|disable|revoke|remove --name N [--password P]
   veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
   veyra vkey budget --app T/A [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
   veyra vkey list [--team T] | rotate|remove
@@ -119,40 +120,77 @@ func runServe(ctx context.Context, cfg config.Config, st *store.Store, logOut io
 		CBCooldown:  cfg.CBCooldown,
 		RetryMax:    cfg.RetryMax,
 	})
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
-		// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
-		WriteTimeout: 0,
-		IdleTimeout:  120 * time.Second,
+
+	newHTTPServer := func(addr string, h http.Handler) *http.Server {
+		return &http.Server{
+			Addr:              addr,
+			Handler:           h,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       60 * time.Second, // 只管请求侧；响应写不受限
+			// WriteTimeout 必须为 0：SSE 长流按 chunk 间隔计时，整体写超时会掐断正常会话。
+			WriteTimeout: 0,
+			IdleTimeout:  120 * time.Second,
+		}
+	}
+
+	var servers []*http.Server
+	if cfg.AdminListenAddr != "" {
+		// 双监听面物理隔离：公网口仅挂 LLM 代理 + 团队门户；内网/Tailscale 口独享超管控制台与 /admin/api/*。
+		servers = append(servers,
+			newHTTPServer(cfg.ListenAddr, srv.PublicHandler()),
+			newHTTPServer(cfg.AdminListenAddr, srv.AdminHandler()),
+		)
+	} else {
+		servers = append(servers, newHTTPServer(cfg.ListenAddr, srv.Handler()))
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
-	go func() {
-		log.Info("Veyra 启动", "listen", cfg.ListenAddr, "role", cfg.Role, "db", cfg.DBPath)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
+	errCh := make(chan error, len(servers))
+	for i, s := range servers {
+		surface := "combined"
+		if len(servers) == 2 {
+			if i == 0 {
+				surface = "public-gateway+portal"
+			} else {
+				surface = "internal-admin"
+			}
 		}
-		errCh <- nil
-	}()
+		go func(httpSrv *http.Server, surf string) {
+			log.Info("Veyra 启动", "listen", httpSrv.Addr, "surface", surf, "role", cfg.Role, "db", cfg.DBPath)
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("%s (%s): %w", surf, httpSrv.Addr, err)
+				return
+			}
+			errCh <- nil
+		}(s, surface)
+	}
 
 	select {
 	case err := <-errCh:
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, s := range servers {
+			_ = s.Shutdown(shutCtx)
+		}
 		return err
 	case <-sigCtx.Done():
 		log.Info("收到退出信号，正在优雅停机...")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := httpSrv.Shutdown(shutCtx); err != nil {
-			return fmt.Errorf("优雅停机失败: %w", err)
+		var firstErr error
+		for _, s := range servers {
+			if err := s.Shutdown(shutCtx); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("优雅停机失败 (%s): %w", s.Addr, err)
+			}
 		}
-		return <-errCh
+		for range servers {
+			if err := <-errCh; err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
 	}
 }
 
@@ -457,8 +495,78 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		}
 		return st.DeleteTeam(ctx, name)
 
+	case "portal":
+		return runTeamPortal(ctx, st, args[1:], stdout)
+
 	default:
 		return fmt.Errorf("未知 team 子命令 %q", args[0])
+	}
+}
+
+func runTeamPortal(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("team portal 需要子命令: enable|reset-password|reset-totp|disable|revoke|remove")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("team portal "+sub, flag.ContinueOnError)
+	name := fs.String("name", "", "团队名")
+	password := fs.String("password", "", "自定义初始密码（留空则自动生成高熵密码）")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	teamName := strings.TrimSpace(*name)
+	if teamName == "" && fs.NArg() > 0 {
+		teamName = strings.TrimSpace(fs.Arg(0))
+	}
+	if teamName == "" {
+		return fmt.Errorf("缺少团队名，请传 --name <team>")
+	}
+	switch sub {
+	case "enable":
+		pwd, status, err := st.EnableTeamPortal(ctx, teamName, *password)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已为团队 %s 开通公网门户登录\n初始密码=%s\n（明文密码仅显示这一次；首次登录时将引导扫码绑定 OTP；totp_enabled=%v）\n",
+			status.TeamName, pwd, status.TOTPEnabled)
+		return nil
+	case "reset-password":
+		pwd, status, err := st.ResetTeamPortalPassword(ctx, teamName, *password)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已重置团队 %s 门户密码（旧会话已全部吊销）\n新密码=%s\n（明文密码仅显示这一次）\n",
+			status.TeamName, pwd)
+		return nil
+	case "reset-totp":
+		status, err := st.ResetTeamPortalTOTP(ctx, teamName)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已重置团队 %s 的 OTP 绑定（旧会话已全部吊销；下次登录将引导重新扫码绑定）\n", status.TeamName)
+		return nil
+	case "disable":
+		status, err := st.SetTeamPortalEnabled(ctx, teamName, false)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已停用团队 %s 的门户登录并吊销全部活跃会话\n", status.TeamName)
+		return nil
+	case "revoke":
+		n, err := st.RevokeTeamPortalSessions(ctx, teamName)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已吊销团队 %s 的 %d 个活跃门户会话\n", teamName, n)
+		return nil
+	case "remove":
+		if err := st.DeleteTeamPortal(ctx, teamName); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已移除团队 %s 的门户登录账号\n", teamName)
+		return nil
+	default:
+		return fmt.Errorf("未知 team portal 子命令 %q", sub)
 	}
 }
 

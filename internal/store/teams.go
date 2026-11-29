@@ -225,6 +225,24 @@ func (s *Store) GetTeamByName(ctx context.Context, name string) (Team, error) {
 	return t, nil
 }
 
+// GetTeamByID 按主键 ID 查询团队。
+func (s *Store) GetTeamByID(ctx context.Context, id int64) (Team, error) {
+	var t Team
+	var allowedRaw string
+	err := s.q.QueryRowContext(ctx, `
+		SELECT id, name, description, budget_nano, budget_period, allowed_models, created_at, updated_at
+		FROM teams WHERE id = ?`, id,
+	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw, &t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Team{}, ErrTeamNotFound
+	}
+	if err != nil {
+		return Team{}, fmt.Errorf("查 team #%d: %w", id, err)
+	}
+	t.AllowedModels = parseAllowedModels(allowedRaw)
+	return t, nil
+}
+
 // ListTeams 列出所有团队，附带旗下 Key 计数与当前预算周期已用成本。
 func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	rows, err := s.q.QueryContext(ctx, `

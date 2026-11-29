@@ -164,6 +164,14 @@ export interface RouteInput {
   targets: RouteTargetRow[]
 }
 
+export interface TeamPortalStatus {
+  configured: boolean
+  enabled: boolean
+  totp_enabled: boolean
+  active_sessions: number
+  last_login_at: number | null
+}
+
 export interface TeamRow {
   id: number
   name: string
@@ -174,6 +182,7 @@ export interface TeamRow {
   key_count: number
   active_key_count: number
   spent_usd: number
+  portal?: TeamPortalStatus
   created_at: number
   updated_at: number
 }
@@ -268,4 +277,138 @@ export interface DimensionRow {
   enabled: boolean
   created_at: number
   updated_at: number
+}
+
+// ---- 监听面探测与公网团队门户 API（Cookie 会话 + X-Veyra-Portal CSRF 防护）----
+
+export interface SurfaceInfo {
+  mode: 'combined' | 'portal' | 'admin'
+  admin_enabled: boolean
+}
+
+export async function fetchSurface(): Promise<SurfaceInfo> {
+  try {
+    const res = await fetch('/api/surface', { credentials: 'same-origin' })
+    if (!res.ok) return { mode: 'combined', admin_enabled: true }
+    return (await res.json()) as SurfaceInfo
+  } catch {
+    return { mode: 'combined', admin_enabled: true }
+  }
+}
+
+export async function portalApi<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (method !== 'GET' && method !== 'HEAD') {
+    headers['X-Veyra-Portal'] = '1'
+  }
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+  }
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  const text = await res.text()
+  if (!res.ok) {
+    throw new ApiError(res.status, parseErrorMessage(text, `HTTP ${res.status}`))
+  }
+  return JSON.parse(text) as T
+}
+
+export async function downloadPortalUsageCSV(
+  since: string,
+  dim?: { key: string; value: string } | null,
+): Promise<void> {
+  const qs = new URLSearchParams()
+  if (since) qs.set('since', since)
+  if (dim && dim.key && dim.value) {
+    qs.set('dim_key', dim.key)
+    qs.set('dim_value', dim.value)
+  }
+  const res = await fetch(`/portal/api/usage/export?${qs.toString()}`, {
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new ApiError(res.status, parseErrorMessage(text, `导出失败（HTTP ${res.status}）`))
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  const dimPart = dim && dim.key && dim.value ? `-${dim.key}` : ''
+  a.download = `veyra-team-usage${dimPart}${since ? `-${since}` : ''}.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export interface PortalTeam {
+  name: string
+  description: string
+  budget_usd: number
+  budget_period: BudgetPeriod
+  spent_usd: number
+  allowed_models: string[]
+  key_count: number
+}
+
+export interface PortalLoginOK {
+  status: 'ok'
+  team: PortalTeam
+}
+
+export interface PortalTOTPSetupRequired {
+  status: 'totp_setup_required'
+  setup_token: string
+  team_name: string
+  secret: string
+  otpauth_uri: string
+}
+
+export type PortalLoginResp = PortalLoginOK | PortalTOTPSetupRequired
+
+export interface PortalMeResp {
+  team: PortalTeam
+  totp_enabled: boolean
+}
+
+export interface PortalAllowedRoute {
+  name: string
+  kind: string
+  strategy: RouteStrategy
+  description: string
+}
+
+export interface PortalAllowedModel {
+  id: string
+  provider: string
+  name: string
+  kind: string
+  price_in_usd_per_mtok: number
+  price_out_usd_per_mtok: number
+}
+
+export interface PortalAllowedModelsResp {
+  restricted: boolean
+  routes: PortalAllowedRoute[]
+  models: PortalAllowedModel[]
+}
+
+export interface PortalDimensionRow {
+  key: string
+  label: string
+  header_name: string
+  description: string
+  enabled: boolean
+}
+
+export interface AdminTeamPortalActionResp {
+  team_name?: string
+  password?: string
+  revoked?: number
+  portal: TeamPortalStatus
 }

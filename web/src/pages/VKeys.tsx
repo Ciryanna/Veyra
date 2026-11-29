@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   api,
+  type AdminTeamPortalActionResp,
   type BudgetPeriod,
   type ModelRow,
   type ProviderRow,
@@ -18,6 +19,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconShield,
 } from '../components/icons'
 import {
   Alert,
@@ -96,6 +98,14 @@ export default function VKeys({
   const [teamAllowed, setTeamAllowed] = useState<string[]>([])
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
+  const [portalBusy, setPortalBusy] = useState(false)
+  const [portalIssued, setPortalIssued] = useState<{
+    teamName: string
+    password: string
+    isReset: boolean
+    totpEnabled: boolean
+  } | null>(null)
+  const [portalPwdCopied, setPortalPwdCopied] = useState(false)
 
   // 右侧抽屉：签发虚拟 Key（必须归属团队，四维预算可单项或组合填）
   const [createOpen, setCreateOpen] = useState(false)
@@ -168,6 +178,107 @@ export default function VKeys({
     () => (editKeyApp ? (rows.find((r) => r.app_name === editKeyApp) ?? null) : null),
     [rows, editKeyApp],
   )
+
+  const liveEditingTeam = useMemo(
+    () => (editingTeam ? (teams.find((t) => t.id === editingTeam.id) ?? editingTeam) : null),
+    [teams, editingTeam],
+  )
+
+  async function portalEnable(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/enable', {
+        team_name: teamNameTarget,
+      })
+      setPortalIssued({
+        teamName: teamNameTarget,
+        password: res.password ?? '',
+        isReset: false,
+        totpEnabled: res.portal.totp_enabled,
+      })
+      setPortalPwdCopied(false)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalResetPassword(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>(
+        'POST',
+        '/admin/api/teams/portal/reset-password',
+        { team_name: teamNameTarget },
+      )
+      setPortalIssued({
+        teamName: teamNameTarget,
+        password: res.password ?? '',
+        isReset: true,
+        totpEnabled: res.portal.totp_enabled,
+      })
+      setPortalPwdCopied(false)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalResetTOTP(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      await api<AdminTeamPortalActionResp>('POST', '/admin/api/teams/portal/reset-totp', {
+        team_name: teamNameTarget,
+      })
+      onNotify(`已重置 ${teamNameTarget} 的 OTP，下次登录需重新扫码绑定`)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalToggleEnabled(teamNameTarget: string, enabled: boolean) {
+    setPortalBusy(true)
+    try {
+      await api<AdminTeamPortalActionResp>('PATCH', '/admin/api/teams/portal/enabled', {
+        team_name: teamNameTarget,
+        enabled,
+      })
+      onNotify(
+        enabled
+          ? `已启用 ${teamNameTarget} 的公网门户登录`
+          : `已停用 ${teamNameTarget} 的公网门户并踢下线全部会话`,
+      )
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
+
+  async function portalRevokeSessions(teamNameTarget: string) {
+    setPortalBusy(true)
+    try {
+      const res = await api<AdminTeamPortalActionResp>(
+        'POST',
+        '/admin/api/teams/portal/revoke-sessions',
+        { team_name: teamNameTarget },
+      )
+      onNotify(`已吊销 ${teamNameTarget} 的 ${res.revoked ?? 0} 个活跃会话`)
+      await load()
+    } catch (e) {
+      onError(e)
+    } finally {
+      setPortalBusy(false)
+    }
+  }
 
   function closeAllDrawers() {
     setTeamDrawerOpen(false)
@@ -593,9 +704,28 @@ export default function VKeys({
                           {t.description || '点击展开右侧抽屉编辑预算与模型范围'}
                         </p>
                       </div>
-                      <Badge tone={isEditingThis ? 'primary' : 'outline'}>
-                        {t.key_count} Key
-                      </Badge>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {t.portal?.configured && (
+                          <Badge
+                            tone={
+                              !t.portal.enabled
+                                ? 'destructive'
+                                : t.portal.totp_enabled
+                                  ? 'success'
+                                  : 'warning'
+                            }
+                          >
+                            {!t.portal.enabled
+                              ? '门户停用'
+                              : t.portal.totp_enabled
+                                ? '门户已绑 OTP'
+                                : '待绑 OTP'}
+                          </Badge>
+                        )}
+                        <Badge tone={isEditingThis ? 'primary' : 'outline'}>
+                          {t.key_count} Key
+                        </Badge>
+                      </div>
                     </div>
 
                     <div className="mt-2.5 flex flex-wrap items-center gap-1">
@@ -1011,6 +1141,119 @@ export default function VKeys({
               )}
             </div>
           </div>
+
+          {liveEditingTeam && (
+            <div className="sm:col-span-2">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--e-text)]">
+                  <IconShield size={14} className="text-[var(--e-primary)]" />
+                  <span>公网门户登录（团队名 + 密码 + OTP）</span>
+                </span>
+                {liveEditingTeam.portal?.configured && (
+                  <Badge
+                    tone={
+                      !liveEditingTeam.portal.enabled
+                        ? 'destructive'
+                        : liveEditingTeam.portal.totp_enabled
+                          ? 'success'
+                          : 'warning'
+                    }
+                  >
+                    {!liveEditingTeam.portal.enabled
+                      ? '已停用'
+                      : liveEditingTeam.portal.totp_enabled
+                        ? '已绑定 OTP'
+                        : '待首次扫码绑定 OTP'}
+                  </Badge>
+                )}
+              </div>
+
+              <div className="mt-2 flex flex-col gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
+                {!liveEditingTeam.portal?.configured ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[12.5px] text-[var(--e-muted)]">
+                      开通后，团队负责人可在公网门户凭「团队名 + 密码 + OTP」管理本团队 Key 与查看用量（看不到其他团队与 Providers）。
+                    </p>
+                    <Button
+                      size="sm"
+                      disabled={portalBusy}
+                      onClick={() => portalEnable(liveEditingTeam.name)}
+                    >
+                      <IconShield size={14} />
+                      <span>{portalBusy ? '开通中…' : '开通门户并生成初始密码'}</span>
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-2 text-[12px]">
+                      <div>
+                        <span className="text-[var(--e-muted)]">登录团队名：</span>
+                        <span className="font-mono font-semibold text-[var(--e-text)]">
+                          {liveEditingTeam.name}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[var(--e-muted)]">活跃会话：</span>
+                        <span className="font-mono font-medium text-[var(--e-text)]">
+                          {liveEditingTeam.portal.active_sessions}
+                        </span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="text-[var(--e-muted)]">最近登录：</span>
+                        <span className="text-[var(--e-text)]">
+                          {liveEditingTeam.portal.last_login_at
+                            ? fmtTime(liveEditingTeam.portal.last_login_at)
+                            : '尚未登录'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--e-border)] pt-2.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() => portalResetPassword(liveEditingTeam.name)}
+                      >
+                        重置密码
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() => portalResetTOTP(liveEditingTeam.name)}
+                      >
+                        重置 OTP
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={portalBusy}
+                        onClick={() =>
+                          portalToggleEnabled(
+                            liveEditingTeam.name,
+                            !liveEditingTeam.portal?.enabled,
+                          )
+                        }
+                      >
+                        {liveEditingTeam.portal.enabled ? '停用登录' : '恢复启用'}
+                      </Button>
+                      {liveEditingTeam.portal.active_sessions > 0 && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={portalBusy}
+                          onClick={() => portalRevokeSessions(liveEditingTeam.name)}
+                        >
+                          踢下线
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
         {teamErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{teamErr}</p>}
       </Drawer>
@@ -1295,6 +1538,53 @@ export default function VKeys({
         <p className="text-[13px] text-[var(--e-muted)]">
           原有团队归属、用途标签、预算上限与历史用量账单全部保留；新明文密钥生成后仅展示一次。
         </p>
+      </Dialog>
+
+      {/* 一次性门户初始密码展示弹窗 */}
+      <Dialog
+        open={Boolean(portalIssued)}
+        title={portalIssued?.isReset ? '团队门户密码已重置' : '团队公网门户已开通'}
+        description="明文密码仅展示这一次，请通过安全渠道发给该团队负责人。"
+        maxWidth="max-w-md"
+        onClose={() => setPortalIssued(null)}
+        footer={<Button onClick={() => setPortalIssued(null)}>我已保存</Button>}
+      >
+        {portalIssued && (
+          <div className="flex flex-col gap-3">
+            <div className="rounded-md border border-[var(--e-border)] bg-[var(--e-bg)] p-3 text-[13px]">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--e-muted)]">登录团队名</span>
+                <span className="font-mono font-semibold text-[var(--e-text)]">
+                  {portalIssued.teamName}
+                </span>
+              </div>
+              <div className="mt-2 border-t border-[var(--e-border)] pt-2">
+                <div className="text-[11.5px] text-[var(--e-muted)]">初始 / 新密码（仅显示一次）</div>
+                <div className="mt-1 font-mono text-[15px] font-bold tracking-wide text-[var(--e-primary)] select-all">
+                  {portalIssued.password}
+                </div>
+              </div>
+            </div>
+            <p className="text-[12.5px] text-[var(--e-muted)]">
+              {portalIssued.totpEnabled
+                ? '该团队已绑定 OTP，历史会话已全部吊销；下次登录需使用新密码 + 原有 6 位动态码。'
+                : '对方首次在公网门户输入团队名与该密码后，页面将自动弹出二维码引导其绑定验证器（OTP）。'}
+            </p>
+            <Button
+              variant="outline"
+              onClick={() => {
+                navigator.clipboard?.writeText(
+                  `团队名: ${portalIssued.teamName}\n密码: ${portalIssued.password}`,
+                )
+                setPortalPwdCopied(true)
+                setTimeout(() => setPortalPwdCopied(false), 1800)
+              }}
+            >
+              {portalPwdCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+              <span>{portalPwdCopied ? '已复制登录凭据' : '复制团队名与密码'}</span>
+            </Button>
+          </div>
+        )}
       </Dialog>
 
       {/* 删除团队确认弹窗 */}
