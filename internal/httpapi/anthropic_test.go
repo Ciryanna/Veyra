@@ -43,6 +43,9 @@ func newAnthropicGateway(t *testing.T) *gateway {
 	}); err != nil {
 		t.Fatalf("登记 anthropic provider: %v", err)
 	}
+	if _, err := g.st.UpsertModel(t.Context(), store.ModelInput{Provider: "claude", Name: "claude-sonnet-4-5"}); err != nil {
+		t.Fatalf("登记 anthropic 白名单模型: %v", err)
+	}
 	return g
 }
 
@@ -142,12 +145,18 @@ func TestMessagesEgressCascade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("egress 登记 anthropic: %v", err)
 	}
+	if _, err := egress.st.UpsertModel(t.Context(), store.ModelInput{Provider: "claude", Name: "claude-sonnet-4-5"}); err != nil {
+		t.Fatalf("egress 登记白名单模型: %v", err)
+	}
 	if _, err := primary.st.UpsertProvider(t.Context(), store.Provider{
 		Name: "claude", Kind: "anthropic",
 		BaseURL: "http://placeholder.invalid/v1", APIKey: "placeholder",
 		Region: "overseas", Enabled: true,
 	}); err != nil {
 		t.Fatalf("primary 登记占位: %v", err)
+	}
+	if _, err := primary.st.UpsertModel(t.Context(), store.ModelInput{Provider: "claude", Name: "claude-sonnet-4-5"}); err != nil {
+		t.Fatalf("primary 登记白名单模型: %v", err)
 	}
 
 	key := primary.newVKey("app-msg")

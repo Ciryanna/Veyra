@@ -2,28 +2,28 @@ import { useCallback, useEffect, useState } from 'react'
 import { ApiError, clearToken, getToken, setToken } from './api'
 import {
   IconChart,
-  IconLayers,
   IconLock,
   IconLogOut,
   IconMoon,
+  IconRoute,
   IconServer,
   IconSun,
   IconUsers,
 } from './components/icons'
 import { Alert, Button, Card, CardContent, Field, Input, Toast } from './components/ui'
 import Dashboard from './pages/Dashboard'
-import Models from './pages/Models'
 import Providers from './pages/Providers'
+import Routes from './pages/Routes'
 import VKeys from './pages/VKeys'
 import { cn } from './lib/utils'
 
-type Tab = 'dashboard' | 'vkeys' | 'providers' | 'models'
+type Tab = 'dashboard' | 'vkeys' | 'providers' | 'routes'
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof IconChart }> = [
   { id: 'dashboard', label: '用量总览', icon: IconChart },
   { id: 'vkeys', label: '团队与 Key', icon: IconUsers },
   { id: 'providers', label: 'Providers', icon: IconServer },
-  { id: 'models', label: '模型登记', icon: IconLayers },
+  { id: 'routes', label: '路由', icon: IconRoute },
 ]
 
 function readStoredTheme(): boolean {
@@ -294,7 +294,7 @@ export default function App() {
           />
         )}
         {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
-        {tab === 'models' && <Models onError={onApiError} onNotify={onNotify} />}
+        {tab === 'routes' && <Routes onError={onApiError} onNotify={onNotify} />}
       </main>
 
       <Toast message={toast} onClose={() => setToast('')} />

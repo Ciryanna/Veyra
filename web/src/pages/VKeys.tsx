@@ -3,6 +3,9 @@ import {
   api,
   UNGROUPED_TEAM,
   type BudgetPeriod,
+  type ModelRow,
+  type ProviderRow,
+  type RouteRow,
   type TeamRow,
   type VKeyCreated,
   type VKeyRow,
@@ -71,6 +74,9 @@ export default function VKeys({
 }) {
   const [teams, setTeams] = useState<TeamRow[]>([])
   const [rows, setRows] = useState<VKeyRow[]>([])
+  const [routes, setRoutes] = useState<RouteRow[]>([])
+  const [providers, setProviders] = useState<ProviderRow[]>([])
+  const [models, setModels] = useState<ModelRow[]>([])
   const [selectedTeam, setSelectedTeam] = useState('') // "" = 全部, UNGROUPED_TEAM = 未分组, or team name
   const [query, setQuery] = useState('')
   const [created, setCreated] = useState<VKeyCreated | null>(null)
@@ -84,6 +90,7 @@ export default function VKeys({
   const [teamDesc, setTeamDesc] = useState('')
   const [teamBudget, setTeamBudget] = useState('')
   const [teamPeriod, setTeamPeriod] = useState<BudgetPeriod>('monthly')
+  const [teamAllowed, setTeamAllowed] = useState<string[]>([])
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
 
@@ -116,12 +123,18 @@ export default function VKeys({
 
   const load = useCallback(async () => {
     try {
-      const [ts, vs] = await Promise.all([
+      const [ts, vs, rts, ps, ms] = await Promise.all([
         api<TeamRow[]>('GET', '/admin/api/teams'),
         api<VKeyRow[]>('GET', '/admin/api/vkeys'),
+        api<RouteRow[]>('GET', '/admin/api/routes'),
+        api<ProviderRow[]>('GET', '/admin/api/providers'),
+        api<ModelRow[]>('GET', '/admin/api/models'),
       ])
       setTeams(ts)
       setRows(vs)
+      setRoutes(rts)
+      setProviders(ps)
+      setModels(ms)
     } catch (e) {
       onError(e)
     }
@@ -162,6 +175,7 @@ export default function VKeys({
     setTeamDesc('')
     setTeamBudget('')
     setTeamPeriod('monthly')
+    setTeamAllowed([])
     setTeamErr('')
     setTeamModalOpen(true)
   }
@@ -172,8 +186,15 @@ export default function VKeys({
     setTeamDesc(t.description)
     setTeamBudget(t.budget_usd > 0 ? String(t.budget_usd) : '')
     setTeamPeriod(t.budget_period || 'monthly')
+    setTeamAllowed(t.allowed_models ?? [])
     setTeamErr('')
     setTeamModalOpen(true)
+  }
+
+  function toggleAllowedRule(rule: string) {
+    setTeamAllowed((prev) =>
+      prev.includes(rule) ? prev.filter((x) => x !== rule) : [...prev, rule],
+    )
   }
 
   async function submitTeam() {
@@ -196,6 +217,7 @@ export default function VKeys({
         description: teamDesc.trim(),
         budget_usd: b,
         budget_period: teamPeriod,
+        allowed_models: teamAllowed,
       })
       if (editingTeam && selectedTeam === editingTeam.name) {
         setSelectedTeam(trimmed)
@@ -531,6 +553,23 @@ export default function VKeys({
                       </Badge>
                     </div>
 
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1">
+                      {!t.allowed_models || t.allowed_models.length === 0 ? (
+                        <Badge tone="outline">全部模型与路由</Badge>
+                      ) : (
+                        <>
+                          {t.allowed_models.slice(0, 3).map((rule) => (
+                            <Badge key={rule} tone="accent" className="font-mono">
+                              {rule}
+                            </Badge>
+                          ))}
+                          {t.allowed_models.length > 3 && (
+                            <Badge tone="outline">+{t.allowed_models.length - 3}</Badge>
+                          )}
+                        </>
+                      )}
+                    </div>
+
                     <div className="mt-3">
                       <div className="flex items-center justify-between text-[12px]">
                         <span className="text-[var(--e-muted)]">
@@ -676,7 +715,10 @@ export default function VKeys({
                           <span className="text-[12px] text-[var(--e-muted)]">—</span>
                         )}
                       </td>
-                      <td className="whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]">
+                      <td
+                        className="max-w-[116px] truncate whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]"
+                        title={v.key_prefix}
+                      >
                         {v.key_prefix}…
                       </td>
                       <td>
@@ -696,33 +738,48 @@ export default function VKeys({
                           <span className="text-[var(--e-muted)]">不限</span>
                         )}
                       </td>
-                      <td className="font-mono text-[13px]">
+                      <td className="whitespace-nowrap font-mono text-[13px]">
                         {v.rpm_limit > 0 ? (
                           <Badge tone="accent">{v.rpm_limit} RPM</Badge>
                         ) : (
                           <span className="text-[var(--e-muted)]">不限</span>
                         )}
                       </td>
-                      <td className="text-[13px] text-[var(--e-muted)]">
+                      <td className="whitespace-nowrap text-[13px] text-[var(--e-muted)]">
                         {fmtTime(v.last_used_at)}
                       </td>
-                      <td className="num">
-                        <div className="inline-flex items-center gap-1">
-                          <Button size="sm" variant="ghost" onClick={() => openLimitEdit(v)}>
+                      <td className="num whitespace-nowrap">
+                        <div className="inline-flex items-center gap-0.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="gap-1 px-2"
+                            onClick={() => openLimitEdit(v)}
+                          >
                             <IconSliders size={14} />
                             <span>限额</span>
                           </Button>
-                          <Button size="sm" variant="ghost" onClick={() => openMetaEdit(v)}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="gap-1 px-2"
+                            onClick={() => openMetaEdit(v)}
+                          >
                             <IconTag size={14} />
                             <span>归属</span>
                           </Button>
-                          <Button size="sm" variant="ghost" onClick={() => toggleKey(v)}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="px-2"
+                            onClick={() => toggleKey(v)}
+                          >
                             {v.enabled ? '禁用' : '启用'}
                           </Button>
                           <Button
                             size="sm"
                             variant="ghost"
-                            className="text-[var(--e-danger)]"
+                            className="px-2 text-[var(--e-danger)]"
                             onClick={() => setConfirmDelKey(v)}
                           >
                             删除
@@ -742,8 +799,8 @@ export default function VKeys({
       <Dialog
         open={teamModalOpen}
         title={editingTeam ? `编辑团队：${editingTeam.name}` : '新建团队'}
-        description="团队用于归集多把不同用途的虚拟 Key，可设置所有 Key 共享的周期总预算上限。"
-        maxWidth="max-w-md"
+        description="团队用于归集多把不同用途的虚拟 Key，可设置团队共享周期预算与允许访问的路由/模型范围。"
+        maxWidth="max-w-lg"
         onClose={() => setTeamModalOpen(false)}
         footer={
           <>
@@ -794,6 +851,114 @@ export default function VKeys({
               <option value="total">累计总额</option>
             </Select>
           </Field>
+
+          <div className="sm:col-span-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-[var(--e-text)]">
+                允许访问的路由与模型（不选 = 全部放行）
+              </span>
+              {teamAllowed.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTeamAllowed([])}
+                  className="text-[12px] text-[var(--e-primary)] hover:underline"
+                >
+                  清空（全部放行）
+                </button>
+              )}
+            </div>
+            <div className="mt-2 flex max-h-[200px] flex-col gap-2.5 overflow-y-auto rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3">
+              {routes.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[11px] font-semibold text-[var(--e-muted)]">虚拟路由</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {routes.map((rt) => {
+                      const on = teamAllowed.includes(rt.name)
+                      return (
+                        <button
+                          key={rt.name}
+                          type="button"
+                          onClick={() => toggleAllowedRule(rt.name)}
+                          className={cn(
+                            'h-7 rounded-md border px-2.5 font-mono text-[12px] font-medium transition-colors duration-150',
+                            on
+                              ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                              : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                          )}
+                        >
+                          {rt.name}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {providers.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[11px] font-semibold text-[var(--e-muted)]">
+                    按 Provider 全部白名单（通配）
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {providers.map((p) => {
+                      const rule = `${p.name}/*`
+                      const on = teamAllowed.includes(rule)
+                      return (
+                        <button
+                          key={rule}
+                          type="button"
+                          onClick={() => toggleAllowedRule(rule)}
+                          className={cn(
+                            'h-7 rounded-md border px-2.5 font-mono text-[12px] font-medium transition-colors duration-150',
+                            on
+                              ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                              : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                          )}
+                        >
+                          {rule}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {models.length > 0 && (
+                <div>
+                  <p className="mb-1.5 text-[11px] font-semibold text-[var(--e-muted)]">
+                    具体白名单模型
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {models.map((m) => {
+                      const rule = `${m.provider}/${m.name}`
+                      const on = teamAllowed.includes(rule)
+                      return (
+                        <button
+                          key={rule}
+                          type="button"
+                          onClick={() => toggleAllowedRule(rule)}
+                          className={cn(
+                            'h-7 rounded-md border px-2.5 font-mono text-[12px] font-medium transition-colors duration-150',
+                            on
+                              ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                              : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                          )}
+                        >
+                          {rule}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {routes.length === 0 && providers.length === 0 && (
+                <p className="text-[12px] text-[var(--e-muted)]">
+                  暂未登记任何 Provider 或路由，默认放行所有已配置白名单模型。
+                </p>
+              )}
+            </div>
+          </div>
         </div>
         {teamErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{teamErr}</p>}
       </Dialog>

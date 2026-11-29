@@ -60,9 +60,18 @@ func TestCLIEndToEnd(t *testing.T) {
 	}
 
 	// team add/list + team-scoped vkey add/list + usage --by team + team remove
-	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25"), "alpha") {
+	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25", "--allow", "free,gemini/*"), "alpha") {
 		t.Fatalf("team add 输出异常")
 	}
+	if !strings.Contains(exec("route", "add", "--name", "gem-route", "--kind", "gemini", "--strategy", "priority", "--target", "gemini/gemini-decision-1:1:1"), "gem-route") {
+		t.Fatalf("route add 输出异常")
+	}
+	if !strings.Contains(exec("route", "list"), "gem-route") {
+		t.Fatalf("route list 未包含 gem-route")
+	}
+	exec("route", "disable", "gem-route")
+	exec("route", "enable", "gem-route")
+	exec("route", "remove", "gem-route")
 	if !strings.Contains(exec("team", "list"), "alpha") {
 		t.Fatalf("team list 未包含 alpha")
 	}

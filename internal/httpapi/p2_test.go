@@ -157,6 +157,7 @@ func TestHTTPAPICircuitBreakerAndRetry(t *testing.T) {
 	st.UpsertProvider(ctx, store.Provider{
 		Name: "flaky", Kind: "openai-compat", BaseURL: upstream.URL, APIKey: "sk-up", Region: "domestic", Enabled: true,
 	})
+	st.UpsertModel(ctx, store.ModelInput{Provider: "flaky", Name: "m1"})
 	vk, _, err := st.CreateVKey(ctx, "cb-app")
 	if err != nil {
 		t.Fatal(err)

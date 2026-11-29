@@ -75,6 +75,11 @@ func newTestGateway(t *testing.T) *gateway {
 	}); err != nil {
 		t.Fatalf("登记 provider: %v", err)
 	}
+	for _, mName := range []string{"fake-chat", "m", "gpt-5"} {
+		if _, err := st.UpsertModel(t.Context(), store.ModelInput{Provider: "fake", Name: mName}); err != nil {
+			t.Fatalf("登记默认白名单模型 %s: %v", mName, err)
+		}
+	}
 
 	srv := httptest.NewServer(httpapi.New(httpapi.Options{
 		Store: st, Log: discardLogger(), AdminToken: "admin-tok",
@@ -317,14 +322,11 @@ func TestChatUnregisteredModel(t *testing.T) {
 	upstreamBehavior = defaultBehavior
 	key := g.newVKey("app-u")
 
-	// 未登记模型直接透传（登记册不是白名单）。
-	resp, _ := g.do("POST", "/v1/chat/completions", key,
+	// 严格白名单：未登记在 provider 白名单中的模型一律 403 model_not_allowed 拒绝。
+	resp, out := g.do("POST", "/v1/chat/completions", key,
 		[]byte(`{"model":"fake/whatever-new-model","messages":[{"role":"user","content":"hi"}]}`))
-	if resp.StatusCode != 200 {
-		t.Fatalf("未登记模型应透传: %d", resp.StatusCode)
-	}
-	if !strings.Contains(g.lastUpReq().Body, `"whatever-new-model"`) {
-		t.Fatalf("透传的 model 名错误: %s", g.lastUpReq().Body)
+	if resp.StatusCode != 403 || !strings.Contains(out, "model_not_allowed") {
+		t.Fatalf("未登记模型应返回 403 model_not_allowed: %d %s", resp.StatusCode, out)
 	}
 }
 
@@ -376,6 +378,9 @@ func TestSystemOne(t *testing.T) {
 		BaseURL: g.upstream.URL + "/v1", APIKey: "ts-key", Region: "overseas", Enabled: true,
 	}); err != nil {
 		t.Fatalf("登记 systemone provider: %v", err)
+	}
+	if _, err := g.st.UpsertModel(t.Context(), store.ModelInput{Provider: "typesafe", Name: "jev-latest"}); err != nil {
+		t.Fatalf("登记 systemone 白名单模型: %v", err)
 	}
 	key := g.newVKey("app-jev")
 

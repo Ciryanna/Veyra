@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/Ciryanna/Veyra/internal/provider"
@@ -19,12 +18,8 @@ const (
 	maxRespBody = 64 << 20
 )
 
-// handleChat 是 /v1/chat/completions 的透传内核。
-//
-// 路由约定：model 写作 "provider/model"（如 deepseek/deepseek-chat），
-// 第一个 "/" 之前是 provider 名（providers.name）——OpenRouter 式多级模型名
-// （openrouter/anthropic/claude-3.5-sonnet）天然兼容：前缀后的全部内容都是模型名。
-// 模型没在 models 表登记也放行（登记册不是白名单），upstream 名默认等于原名。
+// handleChat 是 /v1/chat/completions 的透传内核：
+// 支持命中虚拟路由（如 cn-deepseek、free）或直连白名单 "provider/model"。
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	vk := CurrentVKey(r.Context())
@@ -41,37 +36,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model, _ := m["model"].(string)
-	providerName, modelName, ok := strings.Cut(model, "/")
-	if !ok || providerName == "" || modelName == "" {
-		s.writeAPIError(w, http.StatusBadRequest, "invalid_model",
-			`model 需写作 "provider/model"，如 "deepseek/deepseek-chat"`)
-		return
-	}
 	ev.Model = model
 
-	p, err := s.st.GetProviderByName(r.Context(), providerName)
-	if err != nil {
-		s.writeProviderLookupError(w, http.StatusNotFound, "provider_not_found",
-			"未登记或已禁用的 provider: "+providerName, err)
+	plan, aerr := s.resolveTargets(r.Context(), vk, model, "", false)
+	if aerr != nil {
+		s.writeAPIError(w, aerr.status, aerr.code, aerr.msg)
 		return
 	}
-	ev.ProviderID = p.ID
-
-	// 级联改道（primary 节点）：region=overseas 的 provider 真实凭证在 egress 侧，
-	// 本地 base_url/api_key 只是占位。此时 model 保留完整原始名（含 provider 前缀），
-	// 由 egress 按前缀路由到真实上游——本地模型映射对桥接无意义。
-	upstreamModel := modelName
-	if mm, err := s.st.GetModel(r.Context(), providerName, modelName); err == nil {
-		upstreamModel = mm.UpstreamModel
-		ev.PriceInNano, ev.PriceOutNano = mm.PriceInNano, mm.PriceOutNano
-	}
-	upURL, upKey := provider.ChatURL(p.BaseURL), p.APIKey
-	if s.egressURL != "" && p.Region == "overseas" {
-		upURL = provider.ChatURL(s.egressURL + "/v1")
-		upKey = s.egressKey
-		upstreamModel = model
-	}
-	provider.RewriteModel(m, upstreamModel)
 
 	stream := provider.IsStream(m)
 	injected := false
@@ -79,33 +50,55 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		provider.InjectStreamUsage(m)
 		injected = true
 	}
-	upBody, err := provider.MarshalBody(m)
-	if err != nil {
-		s.writeAPIError(w, http.StatusInternalServerError, "marshal", err.Error())
-		return
+
+	buildSpec := func(cand store.ResolvedCandidate) (upstreamReqSpec, error) {
+		p, mm := cand.Provider, cand.Model
+		upURL, upKey := provider.ChatURL(p.BaseURL), p.APIKey
+		upstreamModel := mm.UpstreamModel
+		if s.egressURL != "" && p.Region == "overseas" {
+			upURL = provider.ChatURL(s.egressURL + "/v1")
+			upKey = s.egressKey
+			upstreamModel = p.Name + "/" + mm.Name
+		}
+		provider.RewriteModel(m, upstreamModel)
+		upBody, err := provider.MarshalBody(m)
+		if err != nil {
+			return upstreamReqSpec{}, err
+		}
+		headers := map[string]string{}
+		if upKey != "" {
+			headers["Authorization"] = "Bearer " + upKey
+		}
+		return upstreamReqSpec{
+			method:  http.MethodPost,
+			url:     upURL,
+			headers: headers,
+			body:    upBody,
+		}, nil
 	}
 
-	resp, err := s.doUpstream(r.Context(), p.Name, http.MethodPost, upURL, upKey, upBody)
+	resp, chosen, err := s.executePlan(r.Context(), plan, buildSpec)
+	ev.ProviderID = chosen.Provider.ID
+	ev.PriceInNano, ev.PriceOutNano = chosen.Model.PriceInNano, chosen.Model.PriceOutNano
 	if err != nil {
 		s.writeUpstreamError(w, r, &ev, start, err)
 		return
 	}
 
 	// 400 回退：个别 OpenAI 兼容端点不认识 stream_options。
-	// 只在错误信息点名 stream_options 时才重发——普通 400（客户端参数错）
-	// 重发没有意义，白白翻倍上游流量。
 	if resp.StatusCode == http.StatusBadRequest && injected {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if bytes.Contains(bytes.ToLower(errBody), []byte("stream_options")) {
 			s.log.Warn("上游不支持 stream_options，去掉注入重发",
-				"provider", p.Name, "model", model)
+				"provider", chosen.Provider.Name, "model", model)
 			provider.StripStreamUsage(m)
-			if upBody, err = provider.MarshalBody(m); err != nil {
-				s.writeAPIError(w, http.StatusInternalServerError, "marshal", err.Error())
+			spec, merr := buildSpec(chosen)
+			if merr != nil {
+				s.writeAPIError(w, http.StatusInternalServerError, "marshal", merr.Error())
 				return
 			}
-			if resp, err = s.doUpstream(r.Context(), p.Name, http.MethodPost, upURL, upKey, upBody); err != nil {
+			if resp, err = s.doUpstreamWithHeaders(r.Context(), chosen.Provider.Name, spec.method, spec.url, spec.headers, spec.body); err != nil {
 				s.writeUpstreamError(w, r, &ev, start, err)
 				return
 			}
@@ -126,13 +119,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.passthroughJSON(w, resp, &ev, start, provider.ExtractChatUsage)
 }
 
-// recordUsage 同步落一行用量并打业务日志。WAL 下单行 INSERT 是毫秒级，
-// 换 goroutine 会引入"进程退出丢账"与并发写竞争，不值。
-// 业务日志（app/model/status/tokens）在这里打而不是 access log——
-// 认证注入的 context 在日志中间件洋葱的外层，access log 拿不到 app。
-//
-// 成本在此统一锁定：单价由路由阶段从 models 表带出（见 UsageEvent 注释），
-// 无论流式/非流式/错误路径，走这里就一定带上"当时的价格"。
+// recordUsage 同步落一行用量并打业务日志。
 func (s *Server) recordUsage(ctx context.Context, ev store.UsageEvent) {
 	ev.CostNano = ev.InputTokens*ev.PriceInNano + ev.OutputTokens*ev.PriceOutNano
 	s.log.Info("调用完成",

@@ -157,6 +157,9 @@ func newGeminiGateway(t *testing.T) *gateway {
 	}); err != nil {
 		t.Fatalf("登记 gemini provider: %v", err)
 	}
+	if _, err := g.st.UpsertModel(t.Context(), store.ModelInput{Provider: "gemini", Name: "gemini-2.5-pro"}); err != nil {
+		t.Fatalf("登记 gemini 白名单模型: %v", err)
+	}
 	return g
 }
 
@@ -269,12 +272,18 @@ func TestGeminiEgressCascade(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("egress 登记 gemini: %v", err)
 	}
+	if _, err := egress.st.UpsertModel(t.Context(), store.ModelInput{Provider: "gemini", Name: "gemini-2.5-pro"}); err != nil {
+		t.Fatalf("egress 登记 gemini 白名单模型: %v", err)
+	}
 	if _, err := primary.st.UpsertProvider(t.Context(), store.Provider{
 		Name: "gemini", Kind: "gemini",
 		BaseURL: "http://placeholder.invalid/v1beta", APIKey: "placeholder",
 		Region: "overseas", Enabled: true,
 	}); err != nil {
 		t.Fatalf("primary 登记占位: %v", err)
+	}
+	if _, err := primary.st.UpsertModel(t.Context(), store.ModelInput{Provider: "gemini", Name: "gemini-2.5-pro"}); err != nil {
+		t.Fatalf("primary 登记 gemini 白名单模型: %v", err)
 	}
 
 	key := primary.newVKey("app-gem")

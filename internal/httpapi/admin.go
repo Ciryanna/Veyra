@@ -48,7 +48,12 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /admin/api/providers", wrap(s.adminDeleteProvider))
 	mux.HandleFunc("GET /admin/api/models", wrap(s.adminListModels))
 	mux.HandleFunc("PUT /admin/api/models", wrap(s.adminPutModel))
+	mux.HandleFunc("PATCH /admin/api/models/enabled", wrap(s.adminPatchModel))
 	mux.HandleFunc("DELETE /admin/api/models", wrap(s.adminDeleteModel))
+	mux.HandleFunc("GET /admin/api/routes", wrap(s.adminListRoutes))
+	mux.HandleFunc("PUT /admin/api/routes", wrap(s.adminPutRoute))
+	mux.HandleFunc("PATCH /admin/api/routes/enabled", wrap(s.adminPatchRoute))
+	mux.HandleFunc("DELETE /admin/api/routes", wrap(s.adminDeleteRoute))
 	mux.HandleFunc("GET /admin/api/teams", wrap(s.adminListTeams))
 	mux.HandleFunc("PUT /admin/api/teams", wrap(s.adminPutTeam))
 	mux.HandleFunc("DELETE /admin/api/teams", wrap(s.adminDeleteTeam))
@@ -184,7 +189,7 @@ func (s *Server) adminDeleteProvider(w http.ResponseWriter, r *http.Request) {
 // 不用路径通配——{name} 不匹配带斜杠的段。
 
 func (s *Server) adminListModels(w http.ResponseWriter, r *http.Request) {
-	ms, err := s.st.ListModels(r.Context())
+	ms, err := s.st.ListAllModels(r.Context())
 	if err != nil {
 		s.writeAPIError(w, 500, "list_models", err.Error())
 		return
@@ -200,6 +205,24 @@ func (s *Server) adminListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminPatchModel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider string `json:"provider"`
+		Name     string `json:"name"`
+		Enabled  bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.Provider) == "" || strings.TrimSpace(req.Name) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 provider、name 与 enabled")
+		return
+	}
+	if err := s.st.SetModelEnabled(r.Context(), req.Provider, req.Name, req.Enabled); err != nil {
+		s.writeAPIError(w, 404, "model_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) adminPutModel(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +271,130 @@ func (s *Server) adminDeleteModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// ---- routes ----
+
+func (s *Server) adminListRoutes(w http.ResponseWriter, r *http.Request) {
+	routes, err := s.st.ListRoutes(r.Context())
+	if err != nil {
+		s.writeAPIError(w, 500, "list_routes", err.Error())
+		return
+	}
+	out := make([]map[string]any, len(routes))
+	for i, rt := range routes {
+		targets := make([]map[string]any, len(rt.Targets))
+		for j, t := range rt.Targets {
+			targets[j] = map[string]any{
+				"provider":   t.ProviderName,
+				"model_name": t.ModelName,
+				"priority":   t.Priority,
+				"weight":     t.Weight,
+				"enabled":    t.Enabled,
+			}
+		}
+		out[i] = map[string]any{
+			"id":          rt.ID,
+			"name":        rt.Name,
+			"kind":        rt.Kind,
+			"strategy":    rt.Strategy,
+			"description": rt.Description,
+			"enabled":     rt.Enabled,
+			"targets":     targets,
+			"created_at":  rt.CreatedAt,
+			"updated_at":  rt.UpdatedAt,
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) adminPutRoute(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Kind        string `json:"kind"`
+		Strategy    string `json:"strategy"`
+		Description string `json:"description"`
+		Targets     []struct {
+			Provider  string `json:"provider"`
+			ModelName string `json:"model_name"`
+			Priority  int    `json:"priority"`
+			Weight    int    `json:"weight"`
+			Enabled   *bool  `json:"enabled"`
+		} `json:"targets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		s.writeAPIError(w, 400, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		s.writeAPIError(w, 400, "missing_name", "name 必填")
+		return
+	}
+	if req.Kind == "" {
+		req.Kind = "openai-compat"
+	}
+	if req.Strategy == "" {
+		req.Strategy = "priority"
+	}
+	targets := make([]store.RouteTarget, len(req.Targets))
+	for i, t := range req.Targets {
+		en := true
+		if t.Enabled != nil {
+			en = *t.Enabled
+		}
+		targets[i] = store.RouteTarget{
+			ProviderName: t.Provider,
+			ModelName:    t.ModelName,
+			Priority:     t.Priority,
+			Weight:       t.Weight,
+			Enabled:      en,
+		}
+	}
+	rt, err := s.st.UpsertRoute(r.Context(), store.Route{
+		Name:        req.Name,
+		Kind:        req.Kind,
+		Strategy:    req.Strategy,
+		Description: req.Description,
+		Targets:     targets,
+	})
+	if err != nil {
+		s.writeAPIError(w, 400, "upsert_route", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"id": rt.ID, "name": rt.Name, "kind": rt.Kind, "strategy": rt.Strategy,
+		"enabled": rt.Enabled, "updated_at": rt.UpdatedAt,
+	})
+}
+
+func (s *Server) adminPatchRoute(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil ||
+		strings.TrimSpace(req.Name) == "" {
+		s.writeAPIError(w, 400, "invalid_request", "需要 name 与 enabled")
+		return
+	}
+	if err := s.st.SetRouteEnabled(r.Context(), req.Name, req.Enabled); err != nil {
+		s.writeAPIError(w, 404, "route_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) adminDeleteRoute(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		s.writeAPIError(w, 400, "missing_name", "name 查询参数必填")
+		return
+	}
+	if err := s.st.DeleteRoute(r.Context(), name); err != nil {
+		s.writeAPIError(w, 404, "route_not_found", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // ---- teams ----
 
 func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
@@ -258,12 +405,17 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, len(teams))
 	for i, t := range teams {
+		allowed := t.AllowedModels
+		if allowed == nil {
+			allowed = []string{}
+		}
 		out[i] = map[string]any{
 			"id":               t.ID,
 			"name":             t.Name,
 			"description":      t.Description,
 			"budget_usd":       store.NanoToUSD(t.BudgetNano),
 			"budget_period":    t.BudgetPeriod,
+			"allowed_models":   allowed,
 			"key_count":        t.KeyCount,
 			"active_key_count": t.ActiveKeyCount,
 			"spent_usd":        store.NanoToUSD(t.SpentNano),
@@ -276,11 +428,12 @@ func (s *Server) adminListTeams(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name         string  `json:"name"`
-		NewName      string  `json:"new_name"`
-		Description  string  `json:"description"`
-		BudgetUSD    float64 `json:"budget_usd"`
-		BudgetPeriod string  `json:"budget_period"`
+		Name          string   `json:"name"`
+		NewName       string   `json:"new_name"`
+		Description   string   `json:"description"`
+		BudgetUSD     float64  `json:"budget_usd"`
+		BudgetPeriod  string   `json:"budget_period"`
+		AllowedModels []string `json:"allowed_models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		s.writeAPIError(w, 400, "invalid_json", err.Error())
@@ -311,22 +464,28 @@ func (s *Server) adminPutTeam(w http.ResponseWriter, r *http.Request) {
 		targetName = renamed.Name
 	}
 	t, err := s.st.UpsertTeam(r.Context(), store.Team{
-		Name:         targetName,
-		Description:  req.Description,
-		BudgetNano:   store.USDToNano(req.BudgetUSD),
-		BudgetPeriod: period,
+		Name:          targetName,
+		Description:   req.Description,
+		BudgetNano:    store.USDToNano(req.BudgetUSD),
+		BudgetPeriod:  period,
+		AllowedModels: req.AllowedModels,
 	})
 	if err != nil {
 		s.writeAPIError(w, 400, "upsert_team", err.Error())
 		return
 	}
+	allowed := t.AllowedModels
+	if allowed == nil {
+		allowed = []string{}
+	}
 	writeJSON(w, 200, map[string]any{
-		"id":            t.ID,
-		"name":          t.Name,
-		"description":   t.Description,
-		"budget_usd":    store.NanoToUSD(t.BudgetNano),
-		"budget_period": t.BudgetPeriod,
-		"updated_at":    t.UpdatedAt,
+		"id":             t.ID,
+		"name":           t.Name,
+		"description":    t.Description,
+		"budget_usd":     store.NanoToUSD(t.BudgetNano),
+		"budget_period":  t.BudgetPeriod,
+		"allowed_models": allowed,
+		"updated_at":     t.UpdatedAt,
 	})
 }
 

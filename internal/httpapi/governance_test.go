@@ -149,6 +149,7 @@ func TestAnthropicBetaHeaderPassthrough(t *testing.T) {
 	st.UpsertProvider(ctx, store.Provider{
 		Name: "anthropic", Kind: "anthropic", BaseURL: upstream.URL, APIKey: "sk-ant", Region: "domestic", Enabled: true,
 	})
+	st.UpsertModel(ctx, store.ModelInput{Provider: "anthropic", Name: "claude-sonnet-4-5"})
 	vk, _, _ := st.CreateVKey(ctx, "claude-code")
 
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/messages",
@@ -205,6 +206,7 @@ func TestGeminiDecisionsEndpointAndCascade(t *testing.T) {
 	prSt.UpsertProvider(ctx, store.Provider{
 		Name: "gemini", Kind: "gemini", BaseURL: "http://placeholder.invalid/v1beta", APIKey: "placeholder", Region: "overseas", Enabled: true,
 	})
+	prSt.UpsertModel(ctx, store.ModelInput{Provider: "gemini", Name: "gemini-decision-1"})
 	prVKey, _, _ := prSt.CreateVKey(ctx, "decision-app")
 
 	// Call via /v1/decisions (Bifrost-compatible path) on primary

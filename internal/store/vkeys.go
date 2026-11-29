@@ -18,22 +18,23 @@ var ErrVKeyNotFound = errors.New("虚拟 key 不存在或已禁用")
 // 库里只存 SHA-256 哈希与显示用前缀。
 // BudgetNano/RPMLimit 为 0 表示不限制；可归属到某个 Team 共享团队总预算。
 type VKey struct {
-	ID               int64
-	AppName          string // 规范唯一标识：有团队时为 "<team>/<label>"，无团队时为原名
-	TeamID           int64  // 0 = 未分组
-	TeamName         string // "" = 未分组
-	TeamBudgetNano   int64  // 所属团队共享预算上限（nanoUSD）；0 = 不限
-	TeamBudgetPeriod string // 所属团队预算周期
-	Label            string // 团队内短名（如 prod / test）；未分组时等于 AppName
-	Purpose          string // 细分用途标签（如 生产 / 测试 / 开发）
-	KeyHash          string
-	KeyPrefix        string
-	Enabled          bool
-	BudgetNano       int64  // 单 Key 周期预算上限（nanoUSD，1e-9 USD）；0 = 不限
-	BudgetPeriod     string // "total" | "daily" | "monthly"
-	RPMLimit         int    // 每分钟最大请求数；0 = 不限
-	CreatedAt        int64
-	LastUsedAt       int64 // 0 = 从未使用
+	ID                int64
+	AppName           string   // 规范唯一标识：有团队时为 "<team>/<label>"，无团队时为原名
+	TeamID            int64    // 0 = 未分组
+	TeamName          string   // "" = 未分组
+	TeamBudgetNano    int64    // 所属团队共享预算上限（nanoUSD）；0 = 不限
+	TeamBudgetPeriod  string   // 所属团队预算周期
+	TeamAllowedModels []string // 所属团队允许访问的路由/模型规则；空 = 不限
+	Label             string   // 团队内短名（如 prod / test）；未分组时等于 AppName
+	Purpose           string   // 细分用途标签（如 生产 / 测试 / 开发）
+	KeyHash           string
+	KeyPrefix         string
+	Enabled           bool
+	BudgetNano        int64  // 单 Key 周期预算上限（nanoUSD，1e-9 USD）；0 = 不限
+	BudgetPeriod      string // "total" | "daily" | "monthly"
+	RPMLimit          int    // 每分钟最大请求数；0 = 不限
+	CreatedAt         int64
+	LastUsedAt        int64 // 0 = 从未使用
 }
 
 // CreateVKeyInput 是签发虚拟 Key 的完整参数，支持指定团队归属、用途标签与限额。
@@ -299,14 +300,46 @@ func (s *Store) UpdateVKeyLimits(ctx context.Context, appName string, budgetNano
 	return nil
 }
 
+// AllowsTarget 判断当前虚拟 Key 所属团队是否被允许访问给定目标：
+// requestedModel 可以是路由名（如 "free"、"cn-deepseek"）或 "provider/model"；
+// 若已解析出直连 providerName + modelName，同时支持匹配 "provider/*" 通配。
+// 团队未配置白名单（空列表）或无团队归属时默认全部放行。
+func (v VKey) AllowsTarget(requestedModel, providerName, modelName string) bool {
+	if len(v.TeamAllowedModels) == 0 {
+		return true
+	}
+	req := strings.TrimSpace(requestedModel)
+	full := ""
+	if providerName != "" && modelName != "" {
+		full = providerName + "/" + modelName
+	}
+	for _, rule := range v.TeamAllowedModels {
+		if rule == "*" {
+			return true
+		}
+		if req != "" && rule == req {
+			return true
+		}
+		if full != "" && rule == full {
+			return true
+		}
+		if providerName != "" && rule == providerName+"/*" {
+			return true
+		}
+	}
+	return false
+}
+
 // FindVKeyByHash 是认证热路径。不存在与禁用同错，避免泄露应用清单。
-// 一并带出所属团队及团队共享预算，供治理中间件零额外查询做预算判定。
+// 一并带出所属团队及团队共享预算/允许模型范围，供治理中间件零额外查询做判定。
 func (s *Store) FindVKeyByHash(ctx context.Context, keyHash string) (VKey, error) {
 	var v VKey
+	var allowedRaw string
 	err := s.q.QueryRowContext(ctx, `
 		SELECT v.id, v.app_name,
 			COALESCE(v.team_id, 0), COALESCE(t.name, ''),
 			COALESCE(t.budget_nano, 0), COALESCE(t.budget_period, 'monthly'),
+			COALESCE(t.allowed_models, ''),
 			v.label, v.purpose,
 			v.key_hash, v.key_prefix, v.enabled,
 			v.budget_nano, v.budget_period, v.rpm_limit, v.created_at, COALESCE(v.last_used_at, 0)
@@ -315,6 +348,7 @@ func (s *Store) FindVKeyByHash(ctx context.Context, keyHash string) (VKey, error
 		WHERE v.key_hash = ? AND v.enabled = 1`, keyHash,
 	).Scan(&v.ID, &v.AppName,
 		&v.TeamID, &v.TeamName, &v.TeamBudgetNano, &v.TeamBudgetPeriod,
+		&allowedRaw,
 		&v.Label, &v.Purpose,
 		&v.KeyHash, &v.KeyPrefix, &v.Enabled,
 		&v.BudgetNano, &v.BudgetPeriod, &v.RPMLimit, &v.CreatedAt, &v.LastUsedAt)
@@ -324,6 +358,7 @@ func (s *Store) FindVKeyByHash(ctx context.Context, keyHash string) (VKey, error
 	if err != nil {
 		return VKey{}, fmt.Errorf("查 vkey: %w", err)
 	}
+	v.TeamAllowedModels = parseAllowedModels(allowedRaw)
 	if v.Label == "" {
 		v.Label = v.AppName
 	}
