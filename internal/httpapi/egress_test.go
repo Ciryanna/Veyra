@@ -91,12 +91,12 @@ func TestEgressRoutingChat(t *testing.T) {
 
 	// egress 节点用自己的节点 vkey 认了这次内部调用并记账。
 	rows, err := egress.st.UsageByVKey(t.Context(), 0, 0)
-	if err != nil || len(rows) != 1 || rows[0].Label != "primary-node" {
+	if err != nil || len(rows) != 1 || rows[0].Label != "default/primary-node" {
 		t.Fatalf("egress 侧应按节点 vkey 记账: %v %+v", err, rows)
 	}
 	// primary 侧也记了账（应用维度）。
 	pRows, err := primary.st.UsageByVKey(t.Context(), 0, 0)
-	if err != nil || len(pRows) != 1 || pRows[0].Label != "app-x" {
+	if err != nil || len(pRows) != 1 || pRows[0].Label != "default/app-x" {
 		t.Fatalf("primary 侧应按应用记账: %v %+v", err, pRows)
 	}
 }

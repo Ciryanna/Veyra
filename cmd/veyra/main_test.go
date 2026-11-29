@@ -43,24 +43,8 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("model list 未包含 gemini/gemini-decision-1")
 	}
 
-	// vkey add with limits + limit update + list
-	vkOut := exec("vkey", "add", "--app", "qa-bot", "--budget-usd", "5.5", "--budget-period", "daily", "--rpm", "30")
-	if !strings.Contains(vkOut, "vkey=vk-") {
-		t.Fatalf("vkey add 未输出明文 key: %s", vkOut)
-	}
-	exec("vkey", "limit", "--app", "qa-bot", "--budget-usd", "12.0", "--budget-period", "monthly", "--rpm", "60")
-	listOut := exec("vkey", "list")
-	if !strings.Contains(listOut, "12.0000") || !strings.Contains(listOut, "monthly") || !strings.Contains(listOut, "60") {
-		t.Fatalf("vkey list 未反映更新后的限额: %s", listOut)
-	}
-
-	// usage (empty ok)
-	if !strings.Contains(exec("usage", "--by", "vkey", "--since", "24h"), "LABEL") {
-		t.Fatalf("usage 输出缺少表头")
-	}
-
-	// team add/list + team-scoped vkey add/list + usage --by team + team remove
-	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25", "--allow", "free,gemini/*"), "alpha") {
+	// team add/list + route add/list/disable/enable/remove
+	if !strings.Contains(exec("team", "add", "--name", "alpha", "--desc", "测试组", "--budget-usd", "25", "--budget-period", "weekly", "--allow", "free,gemini/*"), "alpha") {
 		t.Fatalf("team add 输出异常")
 	}
 	if !strings.Contains(exec("route", "add", "--name", "gem-route", "--kind", "gemini", "--strategy", "priority", "--target", "gemini/gemini-decision-1:1:1"), "gem-route") {
@@ -75,17 +59,38 @@ func TestCLIEndToEnd(t *testing.T) {
 	if !strings.Contains(exec("team", "list"), "alpha") {
 		t.Fatalf("team list 未包含 alpha")
 	}
-	teamVK := exec("vkey", "add", "--team", "alpha", "--app", "prod", "--purpose", "生产", "--rpm", "120")
-	if !strings.Contains(teamVK, "app=alpha/prod") {
-		t.Fatalf("团队下 vkey add 应输出 app=alpha/prod: %s", teamVK)
+
+	// vkey add (must specify --team) with 4D budgets + budget update + rotate + list + remove
+	var tmpOut, tmpErr bytes.Buffer
+	if err := run(ctx, []string{"vkey", "add", "--app", "orphan"}, &tmpOut, &tmpErr); err == nil {
+		t.Fatalf("缺少 --team 的 vkey add 应当报错")
 	}
-	if !strings.Contains(exec("vkey", "list", "--team", "alpha"), "alpha/prod") {
-		t.Fatalf("vkey list --team alpha 未包含 alpha/prod")
+	teamVK := exec("vkey", "add", "--team", "alpha", "--app", "prod", "--purpose", "生产",
+		"--budget-daily", "2.5", "--budget-weekly", "10", "--budget-monthly", "30", "--budget-total", "100")
+	if !strings.Contains(teamVK, "app=alpha/prod") || !strings.Contains(teamVK, "vkey=vk-") {
+		t.Fatalf("团队下 vkey add 输出异常: %s", teamVK)
 	}
-	if !strings.Contains(exec("usage", "--by", "team"), "LABEL") {
-		t.Fatalf("usage --by team 输出缺少表头")
+	exec("vkey", "budget", "--app", "alpha/prod", "--budget-daily", "5.0", "--budget-monthly", "40.0")
+	listOut := exec("vkey", "list", "--team", "alpha")
+	if !strings.Contains(listOut, "alpha/prod") || !strings.Contains(listOut, "5.0000") || !strings.Contains(listOut, "40.0000") {
+		t.Fatalf("vkey list 未反映更新后的四维预算: %s", listOut)
 	}
+	rotOut := exec("vkey", "rotate", "alpha/prod")
+	if !strings.Contains(rotOut, "vkey=vk-") {
+		t.Fatalf("vkey rotate 未输出新明文 key: %s", rotOut)
+	}
+
+	// 团队下仍有 Key 时 team remove 必须拒绝；删掉 Key 后可成功删除团队
+	if err := run(ctx, []string{"team", "remove", "alpha"}, &tmpOut, &tmpErr); err == nil {
+		t.Fatalf("含 Key 的团队删除应当报错")
+	}
+	exec("vkey", "remove", "alpha/prod")
 	exec("team", "remove", "alpha")
+
+	// usage (empty ok)
+	if !strings.Contains(exec("usage", "--by", "team", "--since", "24h"), "LABEL") {
+		t.Fatalf("usage 输出缺少表头")
+	}
 
 	// crypto migrate (idempotent)
 	t.Setenv("VEYRA_CRYPTO_KEY", "cli-test-secret")
@@ -98,11 +103,9 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("二次 crypto migrate 应幂等跳过: %s", m2)
 	}
 
-	// provider/vkey enable & disable support both positional and --name/--app
+	// provider enable & disable support both positional and --name
 	exec("provider", "disable", "--name", "gemini")
 	exec("provider", "enable", "gemini")
-	exec("vkey", "disable", "--app", "qa-bot")
-	exec("vkey", "enable", "qa-bot")
 
 	// usage --export to stdout (-) and file
 	csvStdout := exec("usage", "--export", "-", "--since", "30d")

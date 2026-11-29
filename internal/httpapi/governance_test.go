@@ -38,7 +38,7 @@ func newTestServer(t *testing.T, opts ...func(*Options)) (*store.Store, *httptes
 	return st, ts
 }
 
-func TestVKeyRPMLimitAndBudgetEnforcement(t *testing.T) {
+func TestVKeyComposableBudgetsAndRotation(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"1","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":0}}`)
@@ -58,20 +58,14 @@ func TestVKeyRPMLimitAndBudgetEnforcement(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-
-	// 1. Test RPM limit = 2
-	vkeyRPM, _, err := st.CreateVKey(ctx, "rpm-app")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpdateVKeyLimits(ctx, "rpm-app", 0, "monthly", 2); err != nil {
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "ops"}); err != nil {
 		t.Fatal(err)
 	}
 
-	callChat := func(vk string) *http.Response {
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
-			strings.NewReader(`{"model":"mock/m1","messages":[{"role":"user","content":"hi"}]}`))
-		req.Header.Set("Authorization", "Bearer "+vk)
+	adminDo := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-secret")
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -80,57 +74,85 @@ func TestVKeyRPMLimitAndBudgetEnforcement(t *testing.T) {
 		return resp
 	}
 
-	for i := 0; i < 2; i++ {
-		r := callChat(vkeyRPM)
-		r.Body.Close()
-		if r.StatusCode != 200 {
-			t.Fatalf("第 %d 次请求期望 200，实际 %d", i+1, r.StatusCode)
+	// 1. 不允许签发孤立 Key（未传 team_name 返回 400）
+	orphanResp := adminDo(http.MethodPost, "/admin/api/vkeys", `{"label":"orphan"}`)
+	orphanResp.Body.Close()
+	if orphanResp.StatusCode != 400 {
+		t.Fatalf("孤立 Key 期望 400，实际 %d", orphanResp.StatusCode)
+	}
+
+	// 2. 同时配置每日($1)、每周($2)、每月($3)、累计($4)四维预算
+	vkeyBudget, _, err := st.CreateVKeyWithOptions(ctx, store.CreateVKeyInput{
+		TeamName: "ops", Label: "budget-app", Purpose: "生产",
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(1.0),
+			WeeklyNano:  store.USDToNano(2.0),
+			MonthlyNano: store.USDToNano(3.0),
+			TotalNano:   store.USDToNano(4.0),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callChat := func(vk string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"mock/m1","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+vk)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	r3 := callChat(vkeyRPM)
-	r3.Body.Close()
-	if r3.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("第 3 次请求期望 429，实际 %d", r3.StatusCode)
-	}
-	if r3.Header.Get("Retry-After") == "" {
-		t.Fatalf("429 响应缺少 Retry-After 头")
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
 	}
 
-	// 2. Test Budget limit = $1.00 (1st call spends $1.00, 2nd call blocked with 402)
-	vkeyBudget, _, err := st.CreateVKey(ctx, "budget-app")
-	if err != nil {
-		t.Fatal(err)
+	// 第 1 次成功（累计花费 $1.00），第 2 次触发每日上限($1)
+	if code, body := callChat(vkeyBudget); code != 200 {
+		t.Fatalf("预算内首次请求期望 200，实际 %d: %s", code, body)
 	}
-	if err := st.UpdateVKeyLimits(ctx, "budget-app", store.USDToNano(1.0), "monthly", 0); err != nil {
-		t.Fatal(err)
-	}
-	b1 := callChat(vkeyBudget)
-	b1.Body.Close()
-	if b1.StatusCode != 200 {
-		t.Fatalf("预算内首次请求期望 200，实际 %d", b1.StatusCode)
-	}
-	b2 := callChat(vkeyBudget)
-	b2.Body.Close()
-	if b2.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("超预算后请求期望 402，实际 %d", b2.StatusCode)
+	if code, body := callChat(vkeyBudget); code != http.StatusPaymentRequired || !strings.Contains(body, "每日") {
+		t.Fatalf("超每日预算期望 402 每日，实际 %d: %s", code, body)
 	}
 
-	// 3. Test Admin PATCH /admin/api/vkeys/limits lifts budget to $5.00
-	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/admin/api/vkeys/limits",
-		strings.NewReader(`{"app_name":"budget-app","budget_usd":5.0,"budget_period":"monthly","rpm_limit":0}`))
-	patchReq.Header.Set("Authorization", "Bearer admin-secret")
-	patchResp, err := http.DefaultClient.Do(patchReq)
-	if err != nil {
-		t.Fatal(err)
+	// 仅放开每日上限（保留每周 $2），第 2 次应成功（累计 $2），第 3 次触发每周上限($2)
+	p1 := adminDo(http.MethodPatch, "/admin/api/vkeys/budgets",
+		`{"app_name":"ops/budget-app","budget_daily_usd":0,"budget_weekly_usd":2.0,"budget_monthly_usd":3.0,"budget_total_usd":4.0}`)
+	p1.Body.Close()
+	if p1.StatusCode != 200 {
+		t.Fatalf("PATCH /admin/api/vkeys/budgets 期望 200，实际 %d", p1.StatusCode)
 	}
-	patchResp.Body.Close()
-	if patchResp.StatusCode != 200 {
-		t.Fatalf("PATCH /admin/api/vkeys/limits 期望 200，实际 %d", patchResp.StatusCode)
+	if code, body := callChat(vkeyBudget); code != 200 {
+		t.Fatalf("放开每日上限后期望 200，实际 %d: %s", code, body)
 	}
-	b3 := callChat(vkeyBudget)
-	b3.Body.Close()
-	if b3.StatusCode != 200 {
-		t.Fatalf("提额后请求期望 200，实际 %d", b3.StatusCode)
+	if code, body := callChat(vkeyBudget); code != http.StatusPaymentRequired || !strings.Contains(body, "每周") {
+		t.Fatalf("超每周预算期望 402 每周，实际 %d: %s", code, body)
+	}
+
+	// 放开全部预算到 $10 后，原地轮换 Key：旧 Key 立刻 401，新 Key 正常放行
+	p2 := adminDo(http.MethodPatch, "/admin/api/vkeys/budgets",
+		`{"app_name":"ops/budget-app","budget_daily_usd":0,"budget_weekly_usd":0,"budget_monthly_usd":0,"budget_total_usd":10.0}`)
+	p2.Body.Close()
+	rotResp := adminDo(http.MethodPost, "/admin/api/vkeys/rotate", `{"app_name":"ops/budget-app"}`)
+	defer rotResp.Body.Close()
+	if rotResp.StatusCode != 200 {
+		b, _ := io.ReadAll(rotResp.Body)
+		t.Fatalf("POST /admin/api/vkeys/rotate 期望 200，实际 %d: %s", rotResp.StatusCode, string(b))
+	}
+	var rotOut struct {
+		Key string `json:"key"`
+	}
+	_ = json.NewDecoder(rotResp.Body).Decode(&rotOut)
+	if rotOut.Key == "" || rotOut.Key == vkeyBudget {
+		t.Fatalf("轮换应返回全新密钥: %+v", rotOut)
+	}
+	if code, _ := callChat(vkeyBudget); code != http.StatusUnauthorized {
+		t.Fatalf("轮换后旧 Key 期望 401，实际 %d", code)
+	}
+	if code, body := callChat(rotOut.Key); code != 200 {
+		t.Fatalf("轮换后新 Key 期望 200，实际 %d: %s", code, body)
 	}
 }
 
@@ -150,7 +172,8 @@ func TestAnthropicBetaHeaderPassthrough(t *testing.T) {
 		Name: "anthropic", Kind: "anthropic", BaseURL: upstream.URL, APIKey: "sk-ant", Region: "domestic", Enabled: true,
 	})
 	st.UpsertModel(ctx, store.ModelInput{Provider: "anthropic", Name: "claude-sonnet-4-5"})
-	vk, _, _ := st.CreateVKey(ctx, "claude-code")
+	st.UpsertTeam(ctx, store.Team{Name: "default"})
+	vk, _, _ := st.CreateVKey(ctx, "default", "claude-code")
 
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/messages",
 		strings.NewReader(`{"model":"anthropic/claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
@@ -196,7 +219,8 @@ func TestGeminiDecisionsEndpointAndCascade(t *testing.T) {
 	egSt.UpsertModel(ctx, store.ModelInput{
 		Provider: "gemini", Name: "gemini-decision-1", PriceInNano: store.USDPerMtokToNano(0.10),
 	})
-	egVKey, _, _ := egSt.CreateVKey(ctx, "primary-node")
+	egSt.UpsertTeam(ctx, store.Team{Name: "nodes"})
+	egVKey, _, _ := egSt.CreateVKey(ctx, "nodes", "primary-node")
 
 	// Primary node cascading to egress
 	prSt, primary := newTestServer(t, func(o *Options) {
@@ -207,7 +231,8 @@ func TestGeminiDecisionsEndpointAndCascade(t *testing.T) {
 		Name: "gemini", Kind: "gemini", BaseURL: "http://placeholder.invalid/v1beta", APIKey: "placeholder", Region: "overseas", Enabled: true,
 	})
 	prSt.UpsertModel(ctx, store.ModelInput{Provider: "gemini", Name: "gemini-decision-1"})
-	prVKey, _, _ := prSt.CreateVKey(ctx, "decision-app")
+	prSt.UpsertTeam(ctx, store.Team{Name: "apps"})
+	prVKey, _, _ := prSt.CreateVKey(ctx, "apps", "decision-app")
 
 	// Call via /v1/decisions (Bifrost-compatible path) on primary
 	body := bytes.NewBufferString(`{"model":"gemini/gemini-decision-1","state":"test","questions":["ok?"]}`)

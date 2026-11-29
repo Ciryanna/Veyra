@@ -78,6 +78,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, m Migration) error {
+	// 按 SQLite 官方 12 步表结构迁移约定：在事务外暂时关闭 foreign_keys，
+	// 允许表重建（如放宽 CHECK 约束），提交后立刻重新开启。
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer db.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

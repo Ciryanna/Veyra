@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Ciryanna/Veyra/internal/store"
@@ -19,7 +20,12 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 创建两个团队：alpha 与 beta
+	// 不允许孤立 Key（空 team 必须失败）
+	if _, _, err := st.CreateVKeyWithOptions(ctx, store.CreateVKeyInput{Label: "orphan"}); err == nil {
+		t.Fatal("未指定团队签发 Key 应当报错")
+	}
+
+	// 创建两个团队：alpha 与 beta（含 weekly 周期测试）
 	alpha, err := st.UpsertTeam(ctx, store.Team{
 		Name: "alpha", Description: "核心产品", BudgetNano: store.USDToNano(20), BudgetPeriod: "monthly",
 	})
@@ -27,7 +33,7 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		t.Fatalf("创建 alpha 团队失败: %v", err)
 	}
 	if _, err := st.UpsertTeam(ctx, store.Team{
-		Name: "beta", Description: "实验研究", BudgetNano: store.USDToNano(5), BudgetPeriod: "daily",
+		Name: "beta", Description: "实验研究", BudgetNano: store.USDToNano(5), BudgetPeriod: "weekly",
 	}); err != nil {
 		t.Fatalf("创建 beta 团队失败: %v", err)
 	}
@@ -54,10 +60,6 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("不同团队允许同名 prod，签发 beta/prod 失败: %v", err)
 	}
-	_, kLegacy, err := st.CreateVKey(ctx, "legacy-script")
-	if err != nil {
-		t.Fatalf("签发未分组 legacy-script 失败: %v", err)
-	}
 
 	// 写入用量事件
 	events := []store.UsageEvent{
@@ -67,8 +69,6 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 			InputTokens: 200, OutputTokens: 100, StatusCode: 200, DurationMs: 200, CostNano: store.USDToNano(0.5)},
 		{VKeyID: kBetaProd.ID, ProviderID: p.ID, Model: "deepseek/chat", Endpoint: "chat",
 			InputTokens: 500, OutputTokens: 200, StatusCode: 200, DurationMs: 250, CostNano: store.USDToNano(0.8)},
-		{VKeyID: kLegacy.ID, ProviderID: p.ID, Model: "deepseek/chat", Endpoint: "chat",
-			InputTokens: 100, OutputTokens: 50, StatusCode: 200, DurationMs: 100, CostNano: store.USDToNano(0.2)},
 	}
 	for _, ev := range events {
 		if err := st.InsertUsageEvent(ctx, ev); err != nil {
@@ -76,26 +76,22 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		}
 	}
 
-	// 1. 按团队聚合应出现 alpha (2 req, $2.0)、beta (1 req, $0.8)、未分组 (1 req, $0.2)
+	// 1. 按团队聚合应出现 alpha (2 req, $2.0)、beta (1 req, $0.8)
 	teamRows, err := st.UsageByTeam(ctx, 0, 0, "")
 	if err != nil {
 		t.Fatalf("UsageByTeam 失败: %v", err)
 	}
-	if len(teamRows) != 3 {
-		t.Fatalf("期望 3 个团队分组，实际 %+v", teamRows)
+	if len(teamRows) != 2 {
+		t.Fatalf("期望 2 个团队分组，实际 %+v", teamRows)
 	}
 	if teamRows[0].Label != "alpha" || teamRows[0].Requests != 2 || teamRows[0].CostNano != store.USDToNano(2.0) {
 		t.Fatalf("alpha 团队汇总不符: %+v", teamRows[0])
 	}
 
-	// 2. 下钻筛选：只看 alpha 与只看未分组
+	// 2. 下钻筛选：只看 alpha
 	alphaStats, err := st.StatsSinceFiltered(ctx, 0, "alpha")
 	if err != nil || alphaStats.Requests != 2 || alphaStats.CostNano != store.USDToNano(2.0) {
 		t.Fatalf("alpha stats 筛选异常: %+v, err=%v", alphaStats, err)
-	}
-	ungroupedStats, err := st.StatsSinceFiltered(ctx, 0, store.UngroupedTeamFilter)
-	if err != nil || ungroupedStats.Requests != 1 || ungroupedStats.CostNano != store.USDToNano(0.2) {
-		t.Fatalf("未分组 stats 筛选异常: %+v, err=%v", ungroupedStats, err)
 	}
 	alphaKeys, err := st.UsageByVKeyFiltered(ctx, 0, 0, "alpha")
 	if err != nil || len(alphaKeys) != 2 {
@@ -120,18 +116,20 @@ func TestTeamsLifecycleAndUsageAggregation(t *testing.T) {
 		t.Fatalf("重命名后 core 下 Key 异常: %+v, err=%v", coreKeys, err)
 	}
 
-	// 5. UpdateVKeyMeta 调整归属与用途
-	moved, err := st.UpdateVKeyMeta(ctx, "legacy-script", "beta", "staging", "预发")
-	if err != nil || moved.AppName != "beta/staging" || moved.TeamName != "beta" || moved.Purpose != "预发" {
-		t.Fatalf("UpdateVKeyMeta 异常: %+v, err=%v", moved, err)
+	// 5. UpdateVKeyMeta 不能移入未分组，但可以跨团队迁移
+	if _, err := st.UpdateVKeyMeta(ctx, "beta/prod", "", "prod", "生产"); err == nil {
+		t.Fatal("UpdateVKeyMeta 空 team 应当报错")
+	}
+	moved, err := st.UpdateVKeyMeta(ctx, "beta/prod", "core", "staging", "预发")
+	if err != nil || moved.AppName != "core/staging" || moved.TeamName != "core" || moved.Purpose != "预发" {
+		t.Fatalf("UpdateVKeyMeta 迁移异常: %+v, err=%v", moved, err)
 	}
 
-	// 6. 删除团队不吊销 Key，自动转入未分组
-	if err := st.DeleteTeam(ctx, "beta"); err != nil {
-		t.Fatalf("DeleteTeam 失败: %v", err)
+	// 6. 团队下仍有 Key 时拒绝删除（ErrTeamHasKeys）；无 Key 的团队可正常删除
+	if err := st.DeleteTeam(ctx, "core"); !errors.Is(err, store.ErrTeamHasKeys) {
+		t.Fatalf("删除含 Key 的 core 团队应返回 ErrTeamHasKeys，实际 %v", err)
 	}
-	ungroupedKeys, err := st.ListVKeysByTeam(ctx, store.UngroupedTeamFilter)
-	if err != nil || len(ungroupedKeys) != 2 {
-		t.Fatalf("删除 beta 后其 2 把 Key 应转为未分组，实际: %+v, err=%v", ungroupedKeys, err)
+	if err := st.DeleteTeam(ctx, "beta"); err != nil {
+		t.Fatalf("删除已无 Key 的 beta 团队应成功，实际 %v", err)
 	}
 }

@@ -35,7 +35,19 @@ func TestVKeyLifecycle(t *testing.T) {
 	st := openTestStore(t)
 	ctx := context.Background()
 
-	key1, _, err := st.CreateVKey(ctx, "qa-bot")
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "ops"}); err != nil {
+		t.Fatalf("建团队: %v", err)
+	}
+
+	key1, v1, err := st.CreateVKeyWithOptions(ctx, store.CreateVKeyInput{
+		TeamName: "ops", Label: "qa-bot", Purpose: "测试",
+		Budgets: store.VKeyBudgets{
+			DailyNano:   store.USDToNano(2),
+			WeeklyNano:  store.USDToNano(10),
+			MonthlyNano: store.USDToNano(30),
+			TotalNano:   store.USDToNano(100),
+		},
+	})
 	if err != nil {
 		t.Fatalf("签发: %v", err)
 	}
@@ -46,13 +58,16 @@ func TestVKeyLifecycle(t *testing.T) {
 		t.Fatalf("签发后应可认证: %v", err)
 	}
 
-	// 同名重签 = 重置凭证：旧 key 立即失效。
-	key2, _, err := st.CreateVKey(ctx, "qa-bot")
+	// 原地轮换：旧 key 立即失效，新 key 保留 ID、归属、用途与四维预算。
+	key2, v2, err := st.RotateVKey(ctx, "ops/qa-bot")
 	if err != nil {
-		t.Fatalf("重签: %v", err)
+		t.Fatalf("轮换: %v", err)
 	}
 	if key1 == key2 {
-		t.Fatal("重签应产生新 key")
+		t.Fatal("轮换应产生新 key")
+	}
+	if v2.ID != v1.ID || v2.Purpose != "测试" || v2.Budgets != v1.Budgets {
+		t.Fatalf("轮换应保留原 ID/用途/预算: before=%+v after=%+v", v1, v2)
 	}
 	if _, err := st.FindVKeyByHash(ctx, store.HashVKey(key1)); !errors.Is(err, store.ErrVKeyNotFound) {
 		t.Fatalf("旧 key 应失效，得到 %v", err)
@@ -61,12 +76,12 @@ func TestVKeyLifecycle(t *testing.T) {
 		t.Fatalf("新 key 应可用: %v", err)
 	}
 
-	// 禁用后认证失败，与不存在同错。
-	if err := st.SetVKeyEnabled(ctx, "qa-bot", false); err != nil {
-		t.Fatalf("禁用: %v", err)
+	// 删除后认证失败。
+	if err := st.DeleteVKey(ctx, "ops/qa-bot"); err != nil {
+		t.Fatalf("删除: %v", err)
 	}
 	if _, err := st.FindVKeyByHash(ctx, store.HashVKey(key2)); !errors.Is(err, store.ErrVKeyNotFound) {
-		t.Fatalf("禁用后应拒绝，得到 %v", err)
+		t.Fatalf("删除后应拒绝，得到 %v", err)
 	}
 }
 
@@ -152,11 +167,14 @@ func TestUsageAggregate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("登记 provider: %v", err)
 	}
-	_, _, err = st.CreateVKey(ctx, "app-a")
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "t1"}); err != nil {
+		t.Fatalf("建团队: %v", err)
+	}
+	_, _, err = st.CreateVKey(ctx, "t1", "app-a")
 	if err != nil {
 		t.Fatalf("签发: %v", err)
 	}
-	_, v2, err := st.CreateVKey(ctx, "app-b")
+	_, v2, err := st.CreateVKey(ctx, "t1", "app-b")
 	if err != nil {
 		t.Fatalf("签发: %v", err)
 	}
@@ -181,7 +199,7 @@ func TestUsageAggregate(t *testing.T) {
 		t.Fatalf("应有 1 个应用有记录，得到 %d", len(rows))
 	}
 	r := rows[0]
-	if r.Label != "app-b" || r.Requests != 3 || r.InputTokens != 130 || r.OutputTokens != 50 {
+	if r.Label != "t1/app-b" || r.Requests != 3 || r.InputTokens != 130 || r.OutputTokens != 50 {
 		t.Fatalf("聚合数字错误: %+v", r)
 	}
 	if r.ErrorCount != 2 { // 429 + 网络错误
@@ -268,7 +286,10 @@ func TestUsageCostAggregate(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("登记价格: %v", err)
 	}
-	_, v, err := st.CreateVKey(ctx, "app-cost")
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "billing"}); err != nil {
+		t.Fatalf("建团队: %v", err)
+	}
+	_, v, err := st.CreateVKey(ctx, "billing", "app-cost")
 	if err != nil {
 		t.Fatalf("签发: %v", err)
 	}

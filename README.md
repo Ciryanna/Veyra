@@ -18,8 +18,9 @@ go build -o veyra ./cmd/veyra
 ./veyra provider add --name deepseek --base-url https://api.deepseek.com/v1 --api-key sk-xxx
 ./veyra model add --provider deepseek --name deepseek-chat --price-in 0.27 --price-out 1.10
 
-# 为应用签发虚拟 key（明文只显示这一次）
-./veyra vkey add --app qa-bot
+# 创建团队并签发虚拟 key（所有 key 必须归属团队，明文只显示这一次）
+./veyra team add --name main --desc "主应用团队"
+./veyra vkey add --team main --app qa-bot --purpose 生产 --budget-daily 5 --budget-monthly 50
 
 # 启动
 ./veyra serve                          # 默认 :8080，UI 在 http://localhost:8080
@@ -34,7 +35,7 @@ curl http://localhost:8080/v1/chat/completions \
   -d '{"model":"deepseek/deepseek-chat","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-模型名写作 `provider/model`：第一个 `/` 之前命中登记的 provider 名，其余全部是模型名（OpenRouter 式多级名天然兼容）。未登记的模型名也会透传——登记只为列表、改名映射与成本核算。
+模型名写作 `provider/model` 或虚拟路由名（如 `cn-deepseek`、`free`）。严格白名单默认开启：只有登记在对应 Provider 白名单且启用的模型才允许调用或加入路由，未登记模型一律返回 `403 model_not_allowed`。
 
 ## 端点矩阵
 
@@ -61,11 +62,11 @@ veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out
 veyra model list|enable|disable|remove
 veyra route add --name N [--kind K] [--strategy priority|weighted] [--desc D] --target P/M[:prio[:weight]]
 veyra route list|enable|disable|remove
-veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly] [--allow R1,R2]
+veyra team add --name N [--desc D] [--budget-usd F] [--budget-period daily|weekly|monthly|total] [--allow R1,R2]
 veyra team list|remove
-veyra vkey add --app A [--team T] [--purpose P] [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
-veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
-veyra vkey list [--team T] | enable|disable|remove
+veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
+veyra vkey budget --app T/A [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
+veyra vkey list [--team T] | rotate|remove
 veyra usage [--by team|vkey|provider] [--team T] [--since 24h|7d|30d] [--export FILE|-]
 veyra crypto migrate
 ```
@@ -73,7 +74,7 @@ veyra crypto migrate
 - `--kind`：`openai-compat`（默认）｜`anthropic`｜`gemini`｜`systemone`
 - `--base-url`：与 OpenAI SDK 的 `base_url` 一致（通常含 `/v1`）；anthropic 填 `https://api.anthropic.com/v1`；gemini 填 `https://generativelanguage.googleapis.com/v1beta`
 - `--price-in/--price-out`：USD / 百万 token（如 `0.27`）。**非零即更新**，0/缺省保留原价
-- 同名 `vkey add` = 重置凭证，旧 key 立即失效
+- `vkey rotate <team/name>`：原地轮换凭证（旧 key 立即失效，保留团队归属、四维预算与历史账单）
 
 ## 环境变量
 
@@ -109,7 +110,8 @@ VEYRA_ROLE=egress ./veyra serve
 # 国外侧：登记真实凭证（只存在这台机器的库里）
 veyra provider add --name openai --base-url https://api.openai.com/v1 --api-key sk-xxx --region overseas
 veyra provider add --name typesafe --kind systemone --base-url https://api.typesafe.ai/v1 --api-key ts-xxx --region overseas
-veyra vkey add --app primary-node        # 给主节点的 vkey
+veyra team add --name nodes --desc "级联节点"
+veyra vkey add --team nodes --app primary-node  # 给主节点的 vkey
 
 # 国内主节点
 VEYRA_ROLE=primary \

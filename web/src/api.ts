@@ -2,8 +2,6 @@
 // 令牌本身只经 Header 传输，绝不进 URL）。
 const TOKEN_KEY = 'veyra_admin_token'
 
-export const UNGROUPED_TEAM = '__ungrouped__'
-
 export class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -79,7 +77,7 @@ export async function downloadUsageCSV(since: string, team?: string): Promise<vo
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  const teamPart = team ? `-${team === UNGROUPED_TEAM ? 'ungrouped' : team}` : ''
+  const teamPart = team ? `-${team}` : ''
   a.download = `veyra-usage${teamPart}${since ? `-${since}` : ''}.csv`
   document.body.appendChild(a)
   a.click()
@@ -125,7 +123,7 @@ export interface ModelInput {
   price_out_per_mtok?: number
 }
 
-export type BudgetPeriod = 'monthly' | 'daily' | 'total'
+export type BudgetPeriod = 'daily' | 'weekly' | 'monthly' | 'total'
 
 export type RouteStrategy = 'priority' | 'weighted'
 
@@ -186,28 +184,30 @@ export interface VKeyRow {
   label: string
   purpose: string
   key_prefix: string
-  enabled: boolean
-  budget_usd: number
-  budget_period: BudgetPeriod
-  rpm_limit: number
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
   created_at: number
   last_used_at: number
 }
 
 export interface VKeyCreateInput {
-  team_name?: string
+  team_name: string
   label: string
   purpose?: string
-  budget_usd?: number
-  budget_period?: BudgetPeriod
-  rpm_limit?: number
+  budget_daily_usd?: number
+  budget_weekly_usd?: number
+  budget_monthly_usd?: number
+  budget_total_usd?: number
 }
 
-export interface VKeyLimitsInput {
+export interface VKeyBudgetsInput {
   app_name: string
-  budget_usd: number
-  budget_period: BudgetPeriod
-  rpm_limit: number
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
 }
 
 export interface VKeyMetaInput {
@@ -224,9 +224,10 @@ export interface VKeyCreated {
   purpose: string
   key: string
   key_prefix: string
-  budget_usd: number
-  budget_period: BudgetPeriod
-  rpm_limit: number
+  budget_daily_usd: number
+  budget_weekly_usd: number
+  budget_monthly_usd: number
+  budget_total_usd: number
 }
 
 export interface Stats {

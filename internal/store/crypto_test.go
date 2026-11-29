@@ -160,7 +160,10 @@ func TestListUsageEventsAndCSVExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, vk, err := st.CreateVKey(ctx, "audit-app")
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "audit"}); err != nil {
+		t.Fatal(err)
+	}
+	_, vk, err := st.CreateVKey(ctx, "audit", "audit-app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +212,7 @@ func TestListUsageEventsAndCSVExport(t *testing.T) {
 		t.Fatalf("CSV 表头不匹配:\ngot:  %s\nwant: %s", strings.Join(records[0], ","), wantHeader)
 	}
 	// 第 1 条数据（含特殊字符转义与纳美元精度）
-	if records[1][1] != "audit-app" || records[1][9] != "0.000000042" || records[1][10] != specialErr {
+	if records[1][1] != "audit/audit-app" || records[1][9] != "0.000000042" || records[1][10] != specialErr {
 		t.Fatalf("CSV 特殊字符或精度不符: %#v", records[1])
 	}
 	// 第 2 条数据

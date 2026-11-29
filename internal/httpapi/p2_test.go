@@ -40,7 +40,10 @@ func TestLastUsedAtThrottleAndConcurrentAuth(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	vk, _, err := st.CreateVKey(context.Background(), "throttle-app")
+	if _, err := st.UpsertTeam(context.Background(), store.Team{Name: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	vk, _, err := st.CreateVKey(context.Background(), "ops", "throttle-app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +161,8 @@ func TestHTTPAPICircuitBreakerAndRetry(t *testing.T) {
 		Name: "flaky", Kind: "openai-compat", BaseURL: upstream.URL, APIKey: "sk-up", Region: "domestic", Enabled: true,
 	})
 	st.UpsertModel(ctx, store.ModelInput{Provider: "flaky", Name: "m1"})
-	vk, _, err := st.CreateVKey(ctx, "cb-app")
+	st.UpsertTeam(ctx, store.Team{Name: "ops"})
+	vk, _, err := st.CreateVKey(ctx, "ops", "cb-app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +243,10 @@ func TestAdminUsageExportCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, vk, err := st.CreateVKey(ctx, "export-app")
+	if _, err := st.UpsertTeam(ctx, store.Team{Name: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	_, vk, err := st.CreateVKey(ctx, "ops", "export-app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +294,7 @@ func TestAdminUsageExportCSV(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("期望 2 行（表头+1数据），实际 %d", len(recs))
 	}
-	if recs[1][1] != "export-app" || recs[1][2] != "openai" || recs[1][9] != "0.001234567" || recs[1][10] != errMsg {
+	if recs[1][1] != "ops/export-app" || recs[1][2] != "openai" || recs[1][9] != "0.001234567" || recs[1][10] != errMsg {
 		t.Fatalf("CSV 内容不符: %#v", recs[1])
 	}
 }

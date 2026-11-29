@@ -19,7 +19,6 @@ type Server struct {
 	pc         *provider.Client
 	cb         *provider.CircuitBreaker
 	log        *slog.Logger
-	limiter    *rpmLimiter
 	lastTouch  sync.Map // vkey.ID (int64) -> last touch Unix seconds (int64)
 	now        func() time.Time
 	adminToken string
@@ -51,7 +50,6 @@ func New(opts Options) *Server {
 		}),
 		cb:         provider.NewCircuitBreaker(opts.CBThreshold, opts.CBCooldown),
 		log:        opts.Log,
-		limiter:    newRPMLimiter(),
 		now:        time.Now,
 		adminToken: opts.AdminToken,
 		egressURL:  strings.TrimRight(opts.EgressURL, "/"),

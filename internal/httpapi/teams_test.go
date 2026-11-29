@@ -138,4 +138,11 @@ func TestTeamsSharedBudgetAndAdminEndpoints(t *testing.T) {
 	if err != nil || len(recs) != 3 { // 1 header + 2 rows for alpha
 		t.Fatalf("按团队导出 CSV 异常: err=%v rows=%d", err, len(recs))
 	}
+
+	// 6. 团队下仍有 Key 时 DELETE /admin/api/teams 返回 409 team_has_keys
+	delResp := adminDo(http.MethodDelete, "/admin/api/teams?name=alpha", "")
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusConflict {
+		t.Fatalf("删除含 Key 的团队期望 409，实际 %d", delResp.StatusCode)
+	}
 }

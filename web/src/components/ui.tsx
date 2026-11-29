@@ -113,7 +113,7 @@ export function Select({
   return (
     <select
       className={cn(
-        'e-select-arrow block h-9 w-full appearance-none rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] pl-3 pr-8 text-[14px] text-[var(--e-text)] transition-colors duration-150',
+        'e-select-arrow block h-9 w-full appearance-none rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] py-0 pl-3 pr-8 text-[14px] leading-[34px] text-[var(--e-text)] transition-colors duration-150',
         'hover:border-[var(--e-primary-ring)] focus:border-[var(--e-primary)] focus:outline-none',
         'disabled:cursor-not-allowed disabled:opacity-60',
         className,
@@ -155,7 +155,7 @@ export function Badge({
   return (
     <span
       className={cn(
-        'inline-flex h-[22px] items-center gap-1 whitespace-nowrap rounded-full border px-2 text-[12px] font-semibold leading-none',
+        'inline-flex h-[22px] items-center gap-1 whitespace-nowrap rounded-full border px-2 text-[12px] font-semibold leading-normal',
         tones[tone],
         className,
       )}
