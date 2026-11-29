@@ -15,15 +15,18 @@ import (
 )
 
 type Server struct {
-	st         *store.Store
-	pc         *provider.Client
-	cb         *provider.CircuitBreaker
-	log        *slog.Logger
-	lastTouch  sync.Map // vkey.ID (int64) -> last touch Unix seconds (int64)
-	now        func() time.Time
-	adminToken string
-	egressURL  string // 非空 = primary 模式：overseas provider 改道至此
-	egressKey  string
+	st          *store.Store
+	pc          *provider.Client
+	cb          *provider.CircuitBreaker
+	log         *slog.Logger
+	lastTouch   sync.Map // vkey.ID (int64) -> last touch Unix seconds (int64)
+	dimMu       sync.RWMutex
+	dimKeys     map[string]bool
+	dimLoadedAt time.Time
+	now         func() time.Time
+	adminToken  string
+	egressURL   string // 非空 = primary 模式：overseas provider 改道至此
+	egressKey   string
 }
 
 // Options 是唯一构造入口。AdminToken 为空 = 不注册管理路由，

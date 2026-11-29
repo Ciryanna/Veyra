@@ -15,7 +15,7 @@ import (
 func (s *Server) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	vk := CurrentVKey(r.Context())
-	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "systemone"}
+	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "systemone", Tags: CurrentTags(r.Context())}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody))
 	if err != nil {

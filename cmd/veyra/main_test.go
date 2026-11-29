@@ -87,7 +87,19 @@ func TestCLIEndToEnd(t *testing.T) {
 	exec("vkey", "remove", "alpha/prod")
 	exec("team", "remove", "alpha")
 
-	// usage (empty ok)
+	// dim CLI flow + usage (empty ok)
+	if !strings.Contains(exec("dim", "add", "--key", "user", "--label", "客户", "--desc", "终端用户"), "X-Veyra-User") {
+		t.Fatalf("dim add 输出异常")
+	}
+	if !strings.Contains(exec("dim", "list"), "X-Veyra-User") {
+		t.Fatalf("dim list 未包含 X-Veyra-User")
+	}
+	exec("dim", "disable", "user")
+	exec("dim", "enable", "--key", "user")
+	if !strings.Contains(exec("usage", "--by", "dim:user", "--since", "24h"), "LABEL") {
+		t.Fatalf("usage --by dim:user 输出缺少表头")
+	}
+	exec("dim", "remove", "user")
 	if !strings.Contains(exec("usage", "--by", "team", "--since", "24h"), "LABEL") {
 		t.Fatalf("usage 输出缺少表头")
 	}

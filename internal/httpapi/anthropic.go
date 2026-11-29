@@ -15,7 +15,7 @@ import (
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	vk := CurrentVKey(r.Context())
-	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "messages"}
+	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "messages", Tags: CurrentTags(r.Context())}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody))
 	if err != nil {

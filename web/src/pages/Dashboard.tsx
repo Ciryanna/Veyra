@@ -6,14 +6,13 @@ import {
   type TeamRow,
   type UsageRow,
 } from '../api'
-import { IconDownload, IconRefresh } from '../components/icons'
+import { IconDownload, IconRefresh, IconX } from '../components/icons'
 import {
   Badge,
   Button,
   Card,
   CardContent,
   CardDesc,
-  CardHeader,
   CardTitle,
   EmptyState,
   Segmented,
@@ -65,7 +64,7 @@ export default function Dashboard({
   const [exporting, setExporting] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
 
-  // 切换到单团队视角时默认下钻到「按应用 Key」，切回全部团队时切回「按团队」。
+  // 切换到单团队视角时默认下钻到「按应用 Key」
   useEffect(() => {
     if (teamFilter && by === 'team') {
       setBy('vkey')
@@ -174,22 +173,29 @@ export default function Dashboard({
     return fmtNum(v)
   }
 
-  const dimTitle =
-    by === 'team' ? '团队' : by === 'vkey' ? '应用 Key' : '上游'
+  const dimTitle = by === 'team' ? '团队' : by === 'vkey' ? '应用 Key' : '上游'
 
   return (
     <div className="flex flex-col gap-6">
       {/* 页头：每区仅一个实心紫按钮（导出 CSV） */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-[22px] font-semibold leading-tight text-[var(--e-text)]">
               用量总览
             </h1>
             {teamFilter && (
-              <Badge tone="accent">
-                {activeTeamLabel}
-              </Badge>
+              <span className="inline-flex h-[24px] items-center gap-1 rounded-full bg-[var(--e-accent-soft)] pl-2.5 pr-1.5 text-[12px] font-semibold text-[var(--e-cyan-text)]">
+                <span>团队：{activeTeamLabel}</span>
+                <button
+                  type="button"
+                  aria-label="清除团队筛选"
+                  onClick={() => handleSelectTeam('')}
+                  className="rounded-full p-0.5 hover:bg-black/10"
+                >
+                  <IconX size={12} />
+                </button>
+              </span>
             )}
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
@@ -217,11 +223,11 @@ export default function Dashboard({
           </div>
           <Segmented value={win} options={WINDOWS} onChange={setWin} />
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
-            <IconRefresh size={15} />
+            <IconRefresh size={14} />
             <span>刷新</span>
           </Button>
           <Button size="sm" onClick={handleExport} disabled={exporting}>
-            <IconDownload size={15} />
+            <IconDownload size={14} />
             <span>{exporting ? '导出中…' : '导出 CSV'}</span>
           </Button>
         </div>
@@ -254,7 +260,7 @@ export default function Dashboard({
       {/* 占比分布条：零基条形 + 明快八色顺序 */}
       {distribution.items.length > 0 && (
         <Card>
-          <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-5 pb-3">
             <div>
               <CardTitle>{dimTitle}占比分布</CardTitle>
               <CardDesc>
@@ -270,7 +276,7 @@ export default function Dashboard({
                 { value: 'total_tokens', label: '按 Token' },
               ]}
             />
-          </CardHeader>
+          </div>
           <CardContent className="flex flex-col gap-3">
             <div className="flex h-3 w-full overflow-hidden rounded-full bg-[var(--e-subtle)]">
               {distribution.items.map((item) => (
@@ -303,7 +309,7 @@ export default function Dashboard({
       {/* 汇总明细表 */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-[18px] font-semibold text-[var(--e-text)]">用量汇总</h2>
             {by === 'team' && rows.length > 0 && (
               <span className="text-[12px] text-[var(--e-muted)]">

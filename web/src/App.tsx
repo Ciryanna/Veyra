@@ -8,22 +8,25 @@ import {
   IconRoute,
   IconServer,
   IconSun,
+  IconTag,
   IconUsers,
 } from './components/icons'
 import { Alert, Button, Card, CardContent, Field, Input, Toast } from './components/ui'
 import Dashboard from './pages/Dashboard'
+import Dimensions from './pages/Dimensions'
 import Providers from './pages/Providers'
 import Routes from './pages/Routes'
 import VKeys from './pages/VKeys'
 import { cn } from './lib/utils'
 
-type Tab = 'dashboard' | 'vkeys' | 'providers' | 'routes'
+type Tab = 'dashboard' | 'vkeys' | 'providers' | 'routes' | 'dimensions'
 
-const TABS: Array<{ id: Tab; label: string; icon: typeof IconChart }> = [
-  { id: 'dashboard', label: '用量总览', icon: IconChart },
-  { id: 'vkeys', label: '团队与 Key', icon: IconUsers },
-  { id: 'providers', label: 'Providers', icon: IconServer },
-  { id: 'routes', label: '路由', icon: IconRoute },
+const TABS: Array<{ id: Tab; label: string; mobileLabel: string; icon: typeof IconChart }> = [
+  { id: 'dashboard', label: '用量总览', mobileLabel: '总览', icon: IconChart },
+  { id: 'vkeys', label: '团队与 Key', mobileLabel: '团队', icon: IconUsers },
+  { id: 'providers', label: 'Providers', mobileLabel: '上游', icon: IconServer },
+  { id: 'routes', label: '路由', mobileLabel: '路由', icon: IconRoute },
+  { id: 'dimensions', label: '统计维度', mobileLabel: '维度', icon: IconTag },
 ]
 
 function readStoredTheme(): boolean {
@@ -282,7 +285,7 @@ export default function App() {
 
         <nav
           aria-label="移动端导航"
-          className="grid grid-cols-4 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
+          className="grid grid-cols-5 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
         >
           {TABS.map((t) => {
             const Icon = t.icon
@@ -301,7 +304,7 @@ export default function App() {
                 )}
               >
                 <Icon size={13} className="shrink-0" />
-                <span className="whitespace-nowrap">{t.label}</span>
+                <span className="whitespace-nowrap">{t.mobileLabel}</span>
               </button>
             )
           })}
@@ -343,6 +346,7 @@ export default function App() {
           )}
           {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
           {tab === 'routes' && <Routes onError={onApiError} onNotify={onNotify} />}
+          {tab === 'dimensions' && <Dimensions onError={onApiError} onNotify={onNotify} />}
         </main>
       </div>
 

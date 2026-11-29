@@ -16,7 +16,7 @@ import (
 func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	vk := CurrentVKey(r.Context())
-	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "gemini"}
+	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "gemini", Tags: CurrentTags(r.Context())}
 
 	rest := r.PathValue("rest")
 	pathPart, method, ok := strings.Cut(rest, ":")
@@ -125,7 +125,7 @@ func (s *Server) handleGeminiModels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGeminiDecisions(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	vk := CurrentVKey(r.Context())
-	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "decisions"}
+	ev := store.UsageEvent{VKeyID: vk.ID, AppName: vk.AppName, Endpoint: "decisions", Tags: CurrentTags(r.Context())}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxReqBody))
 	if err != nil {

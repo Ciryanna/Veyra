@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+// UsageFilter 统一封装用量统计、聚合与明细导出的查询过滤条件。
+type UsageFilter struct {
+	Since    int64  // Unix 毫秒，0 = 不限
+	Until    int64  // Unix 毫秒，0 = 不限
+	Team     string // 空 = 全部团队
+	DimKey   string // 可选：按自定义维度下钻过滤（如 user）
+	DimValue string // 可选：维度值（UntaggedDimensionLabel 表示未标记）
+}
+
 // UsageEvent 是一次上游调用的记账行。无论成败都落一行：
 // 失败行（status_code=0 / 4xx / 5xx）同样是"这个应用在干什么"的观测数据。
 type UsageEvent struct {
@@ -17,7 +26,7 @@ type UsageEvent struct {
 	VKeyID       int64
 	ProviderID   int64 // 0 = 未路由到 provider（网络失败/配置缺失）
 	Model        string
-	Endpoint     string // "chat" | "systemone"
+	Endpoint     string // "chat" | "systemone" | ...
 	InputTokens  int64
 	OutputTokens int64
 	StatusCode   int
@@ -28,42 +37,79 @@ type UsageEvent struct {
 	ErrorMsg  string
 	CreatedAt int64
 
-	// AppName 是运行时携带的展示字段（httpapi 业务日志用），不落库——
-	// vkeys 表才是应用名的真相，记账行只存 vkey_id 外键。
+	// Tags 是从客户端 X-Veyra-<key> 请求头采集到的已登记维度标签（仅非空值落 usage_event_tags）。
+	Tags map[string]string `json:"-"`
+
+	// AppName 是运行时携带的展示字段（httpapi 业务日志用），不落库。
 	AppName string `json:"-"`
 
-	// PriceInNano/PriceOutNano 是运行时携带的计费单价（路由时从 models
-	// 表带出），不落库。recordUsage 据此把 CostNano 锁进记账行：
-	// 之后改价不改历史。级联场景下价格配置在哪一跳，成本就记在哪一跳
-	// （egress 中转不重复计费）。
+	// PriceInNano/PriceOutNano 是运行时携带的计费单价，不落库。
 	PriceInNano  int64 `json:"-"`
 	PriceOutNano int64 `json:"-"`
 }
 
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
 	e.CreatedAt = time.Now().UnixMilli()
-	// ProviderID=0 表示未路由到任何 provider（网络失败/配置缺失），落 NULL：
-	// 外键约束下 0 会炸，且 NULL 才是"没有"的正确表达。
 	var providerID any
 	if e.ProviderID > 0 {
 		providerID = e.ProviderID
 	}
-	res, err := s.q.ExecContext(ctx, `
-		INSERT INTO usage_events (vkey_id, provider_id, model, endpoint,
-			input_tokens, output_tokens, status_code, duration_ms, cost_nano, error_msg, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.VKeyID, providerID, e.Model, e.Endpoint,
-		e.InputTokens, e.OutputTokens, e.StatusCode, e.DurationMs, e.CostNano, e.ErrorMsg, e.CreatedAt)
-	if err != nil {
-		return fmt.Errorf("落 usage_events: %w", err)
+
+	// 过滤有效标签；无标签时走单条 INSERT，零额外事务与写盘开销。
+	var cleanTags map[string]string
+	for k, v := range e.Tags {
+		val := SanitizeTagValue(v)
+		if k != "" && val != "" {
+			if cleanTags == nil {
+				cleanTags = make(map[string]string, len(e.Tags))
+			}
+			cleanTags[k] = val
+		}
 	}
-	e.ID, _ = res.LastInsertId()
-	return nil
+
+	insertCore := func(q querier) (int64, error) {
+		res, err := q.ExecContext(ctx, `
+			INSERT INTO usage_events (vkey_id, provider_id, model, endpoint,
+				input_tokens, output_tokens, status_code, duration_ms, cost_nano, error_msg, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			e.VKeyID, providerID, e.Model, e.Endpoint,
+			e.InputTokens, e.OutputTokens, e.StatusCode, e.DurationMs, e.CostNano, e.ErrorMsg, e.CreatedAt)
+		if err != nil {
+			return 0, fmt.Errorf("落 usage_events: %w", err)
+		}
+		id, _ := res.LastInsertId()
+		return id, nil
+	}
+
+	if len(cleanTags) == 0 {
+		id, err := insertCore(s.q)
+		if err != nil {
+			return err
+		}
+		e.ID = id
+		return nil
+	}
+
+	return s.WithinTx(ctx, func(tx *Store) error {
+		id, err := insertCore(tx.q)
+		if err != nil {
+			return err
+		}
+		e.ID = id
+		for k, v := range cleanTags {
+			if _, err := tx.q.ExecContext(ctx,
+				`INSERT OR REPLACE INTO usage_event_tags (event_id, dim_key, dim_value) VALUES (?, ?, ?)`,
+				id, k, v); err != nil {
+				return fmt.Errorf("落 usage_event_tags (%s): %w", k, err)
+			}
+		}
+		return nil
+	})
 }
 
 // UsageRow 是聚合结果。请求数与 token 之和按维度分组。
 type UsageRow struct {
-	Label         string // 应用名或 provider 名
+	Label         string // 团队名、应用名、上游名或自定义维度值
 	Requests      int64
 	InputTokens   int64
 	OutputTokens  int64
@@ -75,25 +121,33 @@ type UsageRow struct {
 
 // UsageByVKey 按应用聚合，since/until 为 Unix 毫秒（0 = 不限）。
 func (s *Store) UsageByVKey(ctx context.Context, since, until int64) ([]UsageRow, error) {
-	return s.UsageByVKeyFiltered(ctx, since, until, "")
+	return s.UsageByVKeyWithFilter(ctx, UsageFilter{Since: since, Until: until})
 }
 
 // UsageByVKeyFiltered 按应用 Key 聚合，支持按团队下钻筛选。
 func (s *Store) UsageByVKeyFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
+	return s.UsageByVKeyWithFilter(ctx, UsageFilter{Since: since, Until: until, Team: teamFilter})
+}
+
+func (s *Store) UsageByVKeyWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
 	return usageAggregate(ctx, s.q, `
-		SELECT v.app_name AS label, COUNT(*) AS requests,
+		SELECT v.app_name AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
 		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id`, since, until, teamFilter,
+		LEFT JOIN teams t ON t.id = v.team_id`, nil, f,
 		"GROUP BY v.app_name ORDER BY requests DESC")
 }
 
-// UsageByTeam 按团队聚合（无团队归属的 Key 归入“未分组”）。
+// UsageByTeam 按团队聚合。
 func (s *Store) UsageByTeam(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
+	return s.UsageByTeamWithFilter(ctx, UsageFilter{Since: since, Until: until, Team: teamFilter})
+}
+
+func (s *Store) UsageByTeamWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
 	return usageAggregate(ctx, s.q, `
 		SELECT COALESCE(t.name, '`+UngroupedTeamLabel+`') AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
@@ -102,17 +156,21 @@ func (s *Store) UsageByTeam(ctx context.Context, since, until int64, teamFilter 
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
 		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id`, since, until, teamFilter,
+		LEFT JOIN teams t ON t.id = v.team_id`, nil, f,
 		"GROUP BY COALESCE(t.name, '"+UngroupedTeamLabel+"') ORDER BY requests DESC")
 }
 
 // UsageByProvider 按上游聚合，since/until 为 Unix 毫秒（0 = 不限）。
 func (s *Store) UsageByProvider(ctx context.Context, since, until int64) ([]UsageRow, error) {
-	return s.UsageByProviderFiltered(ctx, since, until, "")
+	return s.UsageByProviderWithFilter(ctx, UsageFilter{Since: since, Until: until})
 }
 
 // UsageByProviderFiltered 按上游聚合，支持按团队下钻筛选。
 func (s *Store) UsageByProviderFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageRow, error) {
+	return s.UsageByProviderWithFilter(ctx, UsageFilter{Since: since, Until: until, Team: teamFilter})
+}
+
+func (s *Store) UsageByProviderWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
 	return usageAggregate(ctx, s.q, `
 		SELECT COALESCE(p.name, '(未路由)') AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
@@ -122,28 +180,55 @@ func (s *Store) UsageByProviderFiltered(ctx context.Context, since, until int64,
 		FROM usage_events e
 		JOIN vkeys v ON v.id = e.vkey_id
 		LEFT JOIN teams t ON t.id = v.team_id
-		LEFT JOIN providers p ON p.id = e.provider_id`, since, until, teamFilter,
+		LEFT JOIN providers p ON p.id = e.provider_id`, nil, f,
 		"GROUP BY COALESCE(p.name, '(未路由)') ORDER BY requests DESC")
 }
 
-func appendUsageFilters(since, until int64, teamFilter string) (string, []any) {
+// UsageByDimension 按指定的自定义登记维度聚合用量（未带该请求头的调用归为 "(未标记)"，
+// 保证汇总总计始终与顶部 KPI 卡片严丝合缝）。
+func (s *Store) UsageByDimension(ctx context.Context, dimKey string, f UsageFilter) ([]UsageRow, error) {
+	key := strings.ToLower(strings.TrimSpace(dimKey))
+	return usageAggregate(ctx, s.q, `
+		SELECT COALESCE(tg.dim_value, '`+UntaggedDimensionLabel+`') AS agg_label, COUNT(*) AS requests,
+			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
+			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
+			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
+			COALESCE(SUM(e.cost_nano), 0)
+		FROM usage_events e
+		JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = v.team_id
+		LEFT JOIN usage_event_tags tg ON tg.event_id = e.id AND tg.dim_key = ?`, []any{key}, f,
+		"GROUP BY COALESCE(tg.dim_value, '"+UntaggedDimensionLabel+"') ORDER BY requests DESC")
+}
+
+func appendUsageFilters(f UsageFilter) (string, []any) {
 	var conds []string
 	var args []any
-	if since > 0 {
+	if f.Since > 0 {
 		conds = append(conds, "e.created_at >= ?")
-		args = append(args, since)
+		args = append(args, f.Since)
 	}
-	if until > 0 {
+	if f.Until > 0 {
 		conds = append(conds, "e.created_at < ?")
-		args = append(args, until)
+		args = append(args, f.Until)
 	}
-	switch strings.TrimSpace(teamFilter) {
+	switch strings.TrimSpace(f.Team) {
 	case "":
 	case UngroupedTeamFilter:
 		conds = append(conds, "v.team_id IS NULL")
 	default:
 		conds = append(conds, "t.name = ?")
-		args = append(args, strings.TrimSpace(teamFilter))
+		args = append(args, strings.TrimSpace(f.Team))
+	}
+	if dk := strings.ToLower(strings.TrimSpace(f.DimKey)); dk != "" {
+		dv := strings.TrimSpace(f.DimValue)
+		if dv == UntaggedDimensionLabel {
+			conds = append(conds, "NOT EXISTS (SELECT 1 FROM usage_event_tags f WHERE f.event_id = e.id AND f.dim_key = ?)")
+			args = append(args, dk)
+		} else if dv != "" {
+			conds = append(conds, "EXISTS (SELECT 1 FROM usage_event_tags f WHERE f.event_id = e.id AND f.dim_key = ? AND f.dim_value = ?)")
+			args = append(args, dk, dv)
+		}
 	}
 	if len(conds) == 0 {
 		return "", nil
@@ -151,8 +236,12 @@ func appendUsageFilters(since, until int64, teamFilter string) (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-func usageAggregate(ctx context.Context, q querier, selectHead string, since, until int64, teamFilter, tail string) ([]UsageRow, error) {
-	where, args := appendUsageFilters(since, until, teamFilter)
+func usageAggregate(ctx context.Context, q querier, selectHead string, headArgs []any, f UsageFilter, tail string) ([]UsageRow, error) {
+	where, whereArgs := appendUsageFilters(f)
+	args := make([]any, 0, len(headArgs)+len(whereArgs))
+	args = append(args, headArgs...)
+	args = append(args, whereArgs...)
+
 	rows, err := q.QueryContext(ctx, selectHead+where+" "+tail, args...)
 	if err != nil {
 		return nil, fmt.Errorf("聚合 usage: %w", err)
@@ -171,7 +260,6 @@ func usageAggregate(ctx context.Context, q querier, selectHead string, since, un
 }
 
 // VKeyCostSince 查询指定 vkey 自 since（Unix 毫秒，0 = 全量）以来的累计成本（nanoUSD）。
-// 命中 idx_usage_vkey_time 索引，供预算拦截热路径使用。
 func (s *Store) VKeyCostSince(ctx context.Context, vkeyID, since int64) (int64, error) {
 	var total int64
 	var err error
@@ -206,17 +294,22 @@ type UsageDetail struct {
 	DurationMs   int64
 	CostNano     int64
 	ErrorMsg     string
+	Tags         map[string]string
 }
 
-// ListUsageEvents 查询时间窗口内的用量明细（since/until 为 Unix 毫秒，0 = 不限），
-// JOIN vkeys 与 providers，按 created_at DESC 返回。
+// ListUsageEvents 查询时间窗口内的用量明细（since/until 为 Unix 毫秒，0 = 不限）。
 func (s *Store) ListUsageEvents(ctx context.Context, since, until int64) ([]UsageDetail, error) {
-	return s.ListUsageEventsFiltered(ctx, since, until, "")
+	return s.ListUsageEventsWithFilter(ctx, UsageFilter{Since: since, Until: until})
 }
 
-// ListUsageEventsFiltered 支持按团队筛选用量明细（空 = 全部，UngroupedTeamFilter = 未分组）。
+// ListUsageEventsFiltered 支持按团队筛选用量明细。
 func (s *Store) ListUsageEventsFiltered(ctx context.Context, since, until int64, teamFilter string) ([]UsageDetail, error) {
-	where, args := appendUsageFilters(since, until, teamFilter)
+	return s.ListUsageEventsWithFilter(ctx, UsageFilter{Since: since, Until: until, Team: teamFilter})
+}
+
+// ListUsageEventsWithFilter 支持按时间窗口、团队与自定义维度筛选用量明细，并批量回填标签。
+func (s *Store) ListUsageEventsWithFilter(ctx context.Context, f UsageFilter) ([]UsageDetail, error) {
+	where, args := appendUsageFilters(f)
 	rows, err := s.q.QueryContext(ctx, `
 		SELECT e.id, e.created_at, v.app_name, COALESCE(p.name, ''),
 			e.model, e.endpoint, e.input_tokens, e.output_tokens,
@@ -229,8 +322,6 @@ func (s *Store) ListUsageEventsFiltered(ctx context.Context, since, until int64,
 	if err != nil {
 		return nil, fmt.Errorf("列 usage_events 明细: %w", err)
 	}
-	defer rows.Close()
-
 	var out []UsageDetail
 	for rows.Next() {
 		var d UsageDetail
@@ -239,11 +330,66 @@ func (s *Store) ListUsageEventsFiltered(ctx context.Context, since, until int64,
 			&d.Model, &d.Endpoint, &d.InputTokens, &d.OutputTokens,
 			&d.StatusCode, &d.DurationMs, &d.CostNano, &d.ErrorMsg,
 		); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	// MaxOpenConns(1)：必须先关闭主查询 rows 再批量回填标签。
+	rows.Close()
+
+	if len(out) == 0 {
+		return out, nil
+	}
+
+	idxByID := make(map[int64]int, len(out))
+	for i := range out {
+		idxByID[out[i].ID] = i
+	}
+	const chunkSize = 400
+	for start := 0; start < len(out); start += chunkSize {
+		end := start + chunkSize
+		if end > len(out) {
+			end = len(out)
+		}
+		placeholders := make([]string, end-start)
+		idArgs := make([]any, end-start)
+		for i := start; i < end; i++ {
+			placeholders[i-start] = "?"
+			idArgs[i-start] = out[i].ID
+		}
+		tRows, err := s.q.QueryContext(ctx,
+			`SELECT event_id, dim_key, dim_value FROM usage_event_tags WHERE event_id IN (`+strings.Join(placeholders, ",")+`)`,
+			idArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("批量查 usage_event_tags: %w", err)
+		}
+		for tRows.Next() {
+			var eid int64
+			var k, v string
+			if err := tRows.Scan(&eid, &k, &v); err != nil {
+				tRows.Close()
+				return nil, err
+			}
+			if idx, ok := idxByID[eid]; ok {
+				if out[idx].Tags == nil {
+					out[idx].Tags = make(map[string]string)
+				}
+				out[idx].Tags[k] = v
+			}
+		}
+		if err := tRows.Err(); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		tRows.Close()
+	}
+
+	return out, nil
 }
 
 // FormatNanoUSD 将整数 nanoUSD 精确格式化为 9 位小数美元字符串，避免浮点精度丢失。
@@ -256,18 +402,28 @@ func FormatNanoUSD(nano int64) string {
 	return fmt.Sprintf("%s%d.%09d", sign, nano/1e9, nano%1e9)
 }
 
-// WriteUsageCSV 使用标准库 encoding/csv 输出审计明细 CSV。
+// WriteUsageCSV 输出标准 11 列审计明细 CSV（无自定义维度列）。
 func WriteUsageCSV(w io.Writer, rows []UsageDetail) error {
+	return WriteUsageCSVWithDimensions(w, rows, nil)
+}
+
+// WriteUsageCSVWithDimensions 输出审计明细 CSV；若 dimKeys 非空，则在末尾追加 `dim_<key>` 列。
+func WriteUsageCSVWithDimensions(w io.Writer, rows []UsageDetail, dimKeys []string) error {
 	cw := csv.NewWriter(w)
-	header := []string{
+	header := make([]string, 0, 11+len(dimKeys))
+	header = append(header,
 		"timestamp_utc", "app_name", "provider", "model", "endpoint",
 		"input_tokens", "output_tokens", "status_code", "duration_ms", "cost_usd", "error_msg",
+	)
+	for _, k := range dimKeys {
+		header = append(header, "dim_"+k)
 	}
 	if err := cw.Write(header); err != nil {
 		return fmt.Errorf("写 CSV 表头: %w", err)
 	}
 	for _, r := range rows {
-		rec := []string{
+		rec := make([]string, 0, 11+len(dimKeys))
+		rec = append(rec,
 			time.UnixMilli(r.CreatedAt).UTC().Format("2006-01-02T15:04:05.000Z"),
 			r.AppName,
 			r.ProviderName,
@@ -279,6 +435,9 @@ func WriteUsageCSV(w io.Writer, rows []UsageDetail) error {
 			strconv.FormatInt(r.DurationMs, 10),
 			FormatNanoUSD(r.CostNano),
 			r.ErrorMsg,
+		)
+		for _, k := range dimKeys {
+			rec = append(rec, r.Tags[k])
 		}
 		if err := cw.Write(rec); err != nil {
 			return fmt.Errorf("写 CSV 行: %w", err)

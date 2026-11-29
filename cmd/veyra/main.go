@@ -66,6 +66,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runTeam(ctx, st, args[1:], stdout)
 	case "vkey":
 		return runVKey(ctx, st, args[1:], stdout)
+	case "dim":
+		return runDim(ctx, st, args[1:], stdout)
 	case "usage":
 		return runUsage(ctx, st, args[1:], stdout)
 	case "crypto":
@@ -92,7 +94,9 @@ func printUsage(w io.Writer) {
   veyra vkey add --team T --app A [--purpose P] [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
   veyra vkey budget --app T/A [--budget-daily F] [--budget-weekly F] [--budget-monthly F] [--budget-total F]
   veyra vkey list [--team T] | rotate|remove
-  veyra usage [--by team|vkey|provider] [--team T] [--since 24h|7d|30d] [--export FILE|-]
+  veyra dim add --key K [--label L] [--desc D]
+  veyra dim list|enable|disable|remove
+  veyra usage [--by team|vkey|provider|dim:K] [--team T] [--dim-key K --dim-value V] [--since 24h|7d|30d] [--export FILE|-]
   veyra crypto migrate`)
 }
 
@@ -615,10 +619,67 @@ func runCrypto(ctx context.Context, st *store.Store, args []string, stdout io.Wr
 	}
 }
 
+func runDim(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("dim 需要子命令: add|list|enable|disable|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("dim add", flag.ContinueOnError)
+		key := fs.String("key", "", "维度标识（小写字母/数字/短横线，如 user、feature）")
+		label := fs.String("label", "", "展示名（如 用户、功能模块）")
+		desc := fs.String("desc", "", "说明（可选）")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		d, err := st.UpsertDimension(ctx, store.UsageDimension{
+			Key:         *key,
+			Label:       *label,
+			Description: *desc,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已登记维度 %s（展示名=%s，请求头=%s）\n", d.Key, d.Label, d.HeaderName())
+		return nil
+
+	case "list":
+		dims, err := st.ListDimensions(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "KEY\tLABEL\tHEADER\tENABLED\tDESCRIPTION")
+		for _, d := range dims {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", d.Key, d.Label, d.HeaderName(), d.Enabled, d.Description)
+		}
+		return tw.Flush()
+
+	case "enable", "disable":
+		key, err := parseTargetArg("dim "+args[0], "key", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra dim %s <key> 或 --key <key>", args[0])
+		}
+		return st.SetDimensionEnabled(ctx, key, args[0] == "enable")
+
+	case "remove":
+		key, err := parseTargetArg("dim remove", "key", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra dim remove <key> 或 --key <key>")
+		}
+		return st.DeleteDimension(ctx, key)
+
+	default:
+		return fmt.Errorf("未知 dim 子命令 %q", args[0])
+	}
+}
+
 func runUsage(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
-	by := fs.String("by", "vkey", "聚合维度: team|vkey|provider")
+	by := fs.String("by", "vkey", "聚合维度: team|vkey|provider|dim:<key>")
 	team := fs.String("team", "", "按团队筛选（空=全部）")
+	dimKey := fs.String("dim-key", "", "按登记维度下钻筛选的 key（如 user）")
+	dimValue := fs.String("dim-value", "", "按登记维度下钻筛选的值（如 alice）")
 	since := fs.String("since", "", "时间窗口，如 24h|7d|30d（空=全量）")
 	exportPath := fs.String("export", "", "导出明细 CSV 到指定文件（- 表示标准输出）")
 	if err := fs.Parse(args); err != nil {
@@ -628,19 +689,33 @@ func runUsage(ctx context.Context, st *store.Store, args []string, stdout io.Wri
 	if err != nil {
 		return err
 	}
+	filter := store.UsageFilter{
+		Since:    sinceMs,
+		Team:     *team,
+		DimKey:   *dimKey,
+		DimValue: *dimValue,
+	}
 	if p := strings.TrimSpace(*exportPath); p != "" {
-		details, err := st.ListUsageEventsFiltered(ctx, sinceMs, 0, *team)
+		details, err := st.ListUsageEventsWithFilter(ctx, filter)
 		if err != nil {
 			return err
 		}
+		dims, err := st.ListDimensions(ctx)
+		if err != nil {
+			return err
+		}
+		dimKeys := make([]string, 0, len(dims))
+		for _, d := range dims {
+			dimKeys = append(dimKeys, d.Key)
+		}
 		if p == "-" {
-			return store.WriteUsageCSV(stdout, details)
+			return store.WriteUsageCSVWithDimensions(stdout, details, dimKeys)
 		}
 		f, err := os.Create(p)
 		if err != nil {
 			return fmt.Errorf("创建导出文件 %s: %w", p, err)
 		}
-		if err := store.WriteUsageCSV(f, details); err != nil {
+		if err := store.WriteUsageCSVWithDimensions(f, details, dimKeys); err != nil {
 			f.Close()
 			return err
 		}
@@ -651,15 +726,21 @@ func runUsage(ctx context.Context, st *store.Store, args []string, stdout io.Wri
 		return nil
 	}
 	var rows []store.UsageRow
-	switch *by {
-	case "team":
-		rows, err = st.UsageByTeam(ctx, sinceMs, 0, *team)
-	case "vkey":
-		rows, err = st.UsageByVKeyFiltered(ctx, sinceMs, 0, *team)
-	case "provider":
-		rows, err = st.UsageByProviderFiltered(ctx, sinceMs, 0, *team)
+	switch {
+	case *by == "team":
+		rows, err = st.UsageByTeamWithFilter(ctx, filter)
+	case *by == "vkey":
+		rows, err = st.UsageByVKeyWithFilter(ctx, filter)
+	case *by == "provider":
+		rows, err = st.UsageByProviderWithFilter(ctx, filter)
+	case strings.HasPrefix(*by, "dim:"):
+		dk := strings.TrimSpace(strings.TrimPrefix(*by, "dim:"))
+		if dk == "" {
+			return fmt.Errorf("--by dim:<key> 缺少维度 key")
+		}
+		rows, err = st.UsageByDimension(ctx, dk, filter)
 	default:
-		return fmt.Errorf("--by 只接受 team|vkey|provider")
+		return fmt.Errorf("--by 只接受 team|vkey|provider|dim:<key>")
 	}
 	if err != nil {
 		return err
