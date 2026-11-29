@@ -226,3 +226,11 @@ export function IconShield(props: IconProps) {
     </Icon>
   )
 }
+
+export function IconChevronRight(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m9 18 6-6-6-6" />
+    </Icon>
+  )
+}

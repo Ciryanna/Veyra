@@ -13,12 +13,11 @@ import {
 import {
   IconChart,
   IconCheck,
+  IconChevronRight,
   IconCopy,
   IconKey,
   IconPlus,
   IconSearch,
-  IconSliders,
-  IconTag,
 } from '../components/icons'
 import {
   Alert,
@@ -26,6 +25,7 @@ import {
   Button,
   Card,
   Dialog,
+  Drawer,
   EmptyState,
   Field,
   Input,
@@ -83,8 +83,8 @@ export default function VKeys({
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
 
-  // 新建 / 编辑团队弹窗
-  const [teamModalOpen, setTeamModalOpen] = useState(false)
+  // 右侧抽屉：新建 / 编辑团队
+  const [teamDrawerOpen, setTeamDrawerOpen] = useState(false)
   const [editingTeam, setEditingTeam] = useState<TeamRow | null>(null)
   const [teamName, setTeamName] = useState('')
   const [teamDesc, setTeamDesc] = useState('')
@@ -94,7 +94,7 @@ export default function VKeys({
   const [teamErr, setTeamErr] = useState('')
   const [confirmDelTeam, setConfirmDelTeam] = useState<TeamRow | null>(null)
 
-  // 签发虚拟 Key 弹窗
+  // 右侧抽屉：签发虚拟 Key
   const [createOpen, setCreateOpen] = useState(false)
   const [vkTeam, setVkTeam] = useState('')
   const [vkLabel, setVkLabel] = useState('')
@@ -104,19 +104,15 @@ export default function VKeys({
   const [rpmStr, setRpmStr] = useState('')
   const [createErr, setCreateErr] = useState('')
 
-  // 编辑限额弹窗
-  const [limitTarget, setLimitTarget] = useState<VKeyRow | null>(null)
-  const [editBudget, setEditBudget] = useState('')
-  const [editPeriod, setEditPeriod] = useState<BudgetPeriod>('monthly')
-  const [editRpm, setEditRpm] = useState('')
-  const [limitErr, setLimitErr] = useState('')
-
-  // 调整归属与用途弹窗
-  const [metaTarget, setMetaTarget] = useState<VKeyRow | null>(null)
+  // 右侧抽屉：统一编辑虚拟 Key（归属用途 + 预算限额 + 启停/删除）
+  const [editKeyApp, setEditKeyApp] = useState<string | null>(null)
   const [metaTeam, setMetaTeam] = useState('')
   const [metaLabel, setMetaLabel] = useState('')
   const [metaPurpose, setMetaPurpose] = useState('')
-  const [metaErr, setMetaErr] = useState('')
+  const [editBudget, setEditBudget] = useState('')
+  const [editPeriod, setEditPeriod] = useState<BudgetPeriod>('monthly')
+  const [editRpm, setEditRpm] = useState('')
+  const [editKeyErr, setEditKeyErr] = useState('')
 
   // 删除 Key 确认
   const [confirmDelKey, setConfirmDelKey] = useState<VKeyRow | null>(null)
@@ -167,9 +163,21 @@ export default function VKeys({
     })
   }, [rows, selectedTeam, query])
 
+  const editKeyTarget = useMemo(
+    () => (editKeyApp ? (rows.find((r) => r.app_name === editKeyApp) ?? null) : null),
+    [rows, editKeyApp],
+  )
+
+  function closeAllDrawers() {
+    setTeamDrawerOpen(false)
+    setCreateOpen(false)
+    setEditKeyApp(null)
+  }
+
   // ---- 团队操作 ----
 
   function openCreateTeam() {
+    closeAllDrawers()
     setEditingTeam(null)
     setTeamName('')
     setTeamDesc('')
@@ -177,10 +185,11 @@ export default function VKeys({
     setTeamPeriod('monthly')
     setTeamAllowed([])
     setTeamErr('')
-    setTeamModalOpen(true)
+    setTeamDrawerOpen(true)
   }
 
   function openEditTeam(t: TeamRow) {
+    closeAllDrawers()
     setEditingTeam(t)
     setTeamName(t.name)
     setTeamDesc(t.description)
@@ -188,7 +197,7 @@ export default function VKeys({
     setTeamPeriod(t.budget_period || 'monthly')
     setTeamAllowed(t.allowed_models ?? [])
     setTeamErr('')
-    setTeamModalOpen(true)
+    setTeamDrawerOpen(true)
   }
 
   function toggleAllowedRule(rule: string) {
@@ -222,7 +231,7 @@ export default function VKeys({
       if (editingTeam && selectedTeam === editingTeam.name) {
         setSelectedTeam(trimmed)
       }
-      setTeamModalOpen(false)
+      setTeamDrawerOpen(false)
       onNotify(editingTeam ? `已更新团队 ${trimmed}` : `已创建团队 ${trimmed}`)
       await load()
     } catch (e) {
@@ -239,6 +248,7 @@ export default function VKeys({
     try {
       await api('DELETE', `/admin/api/teams?name=${encodeURIComponent(target.name)}`)
       if (selectedTeam === target.name) setSelectedTeam('')
+      if (editingTeam?.name === target.name) setTeamDrawerOpen(false)
       onNotify(`已删除团队 ${target.name}（原有 Key 已转入未分组）`)
       await load()
     } catch (e) {
@@ -249,6 +259,7 @@ export default function VKeys({
   // ---- 虚拟 Key 操作 ----
 
   function openCreateKey(presetTeam?: string) {
+    closeAllDrawers()
     const initialTeam =
       presetTeam !== undefined
         ? presetTeam
@@ -303,69 +314,71 @@ export default function VKeys({
     }
   }
 
-  function openLimitEdit(v: VKeyRow) {
-    setLimitTarget(v)
-    setEditBudget(v.budget_usd > 0 ? String(v.budget_usd) : '')
-    setEditPeriod(v.budget_period || 'monthly')
-    setEditRpm(v.rpm_limit > 0 ? String(v.rpm_limit) : '')
-    setLimitErr('')
-  }
-
-  async function submitLimits() {
-    if (!limitTarget) return
-    setLimitErr('')
-    const b = parseNonNegNumber(editBudget)
-    const r = parseNonNegInt(editRpm)
-    if (b === null || r === null) {
-      setLimitErr('预算与 RPM 均需为非负数（0 或留空表示不限）')
-      return
-    }
-    setBusy(true)
-    try {
-      await api('PATCH', '/admin/api/vkeys/limits', {
-        app_name: limitTarget.app_name,
-        budget_usd: b,
-        budget_period: editPeriod,
-        rpm_limit: r,
-      })
-      onNotify(`已更新 ${limitTarget.app_name} 的预算与速率策略`)
-      setLimitTarget(null)
-      await load()
-    } catch (e) {
-      setLimitErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  function openMetaEdit(v: VKeyRow) {
-    setMetaTarget(v)
+  function openEditKey(v: VKeyRow) {
+    closeAllDrawers()
+    setEditKeyApp(v.app_name)
     setMetaTeam(v.team_name || '')
     setMetaLabel(v.label || v.app_name)
     setMetaPurpose(v.purpose || '')
-    setMetaErr('')
+    setEditBudget(v.budget_usd > 0 ? String(v.budget_usd) : '')
+    setEditPeriod(v.budget_period || 'monthly')
+    setEditRpm(v.rpm_limit > 0 ? String(v.rpm_limit) : '')
+    setEditKeyErr('')
   }
 
-  async function submitMeta() {
-    if (!metaTarget) return
-    setMetaErr('')
-    if (!metaLabel.trim()) {
-      setMetaErr('Key 名称不能为空')
+  async function submitEditKey() {
+    if (!editKeyTarget) return
+    setEditKeyErr('')
+    const trimmedLabel = metaLabel.trim()
+    if (!trimmedLabel) {
+      setEditKeyErr('Key 名称不能为空')
       return
     }
+    const b = parseNonNegNumber(editBudget)
+    const r = parseNonNegInt(editRpm)
+    if (b === null || r === null) {
+      setEditKeyErr('预算与 RPM 均需为非负数（0 或留空表示不限）')
+      return
+    }
+
+    const limitsChanged =
+      b !== editKeyTarget.budget_usd ||
+      editPeriod !== (editKeyTarget.budget_period || 'monthly') ||
+      r !== editKeyTarget.rpm_limit
+    const metaChanged =
+      metaTeam !== (editKeyTarget.team_name || '') ||
+      trimmedLabel !== (editKeyTarget.label || editKeyTarget.app_name) ||
+      metaPurpose.trim() !== (editKeyTarget.purpose || '')
+
+    if (!limitsChanged && !metaChanged) {
+      setEditKeyApp(null)
+      return
+    }
+
     setBusy(true)
     try {
-      await api('PATCH', '/admin/api/vkeys/meta', {
-        app_name: metaTarget.app_name,
-        team_name: metaTeam,
-        label: metaLabel.trim(),
-        purpose: metaPurpose.trim(),
-      })
-      onNotify(`已更新 ${metaTarget.app_name} 的团队归属与用途`)
-      setMetaTarget(null)
+      // 先更新限额（仍用当前 app_name），再更新归属/名称（可能变更 app_name）
+      if (limitsChanged) {
+        await api('PATCH', '/admin/api/vkeys/limits', {
+          app_name: editKeyTarget.app_name,
+          budget_usd: b,
+          budget_period: editPeriod,
+          rpm_limit: r,
+        })
+      }
+      if (metaChanged) {
+        await api('PATCH', '/admin/api/vkeys/meta', {
+          app_name: editKeyTarget.app_name,
+          team_name: metaTeam,
+          label: trimmedLabel,
+          purpose: metaPurpose.trim(),
+        })
+      }
+      onNotify(`已保存虚拟 Key「${editKeyTarget.app_name}」的配置`)
+      setEditKeyApp(null)
       await load()
     } catch (e) {
-      setMetaErr(e instanceof Error ? e.message : String(e))
+      setEditKeyErr(e instanceof Error ? e.message : String(e))
     } finally {
       setBusy(false)
     }
@@ -387,6 +400,7 @@ export default function VKeys({
     setConfirmDelKey(null)
     try {
       await api('DELETE', `/admin/api/vkeys?app=${encodeURIComponent(target.app_name)}`)
+      if (editKeyApp === target.app_name) setEditKeyApp(null)
       onNotify(`已删除虚拟 Key ${target.app_name}`)
       await load()
     } catch (e) {
@@ -418,7 +432,7 @@ export default function VKeys({
             <Badge tone="outline">{rows.length} Key</Badge>
           </div>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            按应用/团队分组管理多把细分用途的虚拟 Key（如生产、测试、开发），支持团队共享总预算与单 Key 限流
+            按应用/团队分组管理虚拟 Key、团队共享预算与模型访问范围；点击任意团队卡片或 Key 行在右侧编辑
           </p>
         </div>
 
@@ -475,6 +489,22 @@ export default function VKeys({
               <span>全部 Key</span>
               <span className="font-mono text-[11px] opacity-80">{rows.length}</span>
             </button>
+            {teams.map((t) => (
+              <button
+                key={t.name}
+                type="button"
+                onClick={() => setSelectedTeam(selectedTeam === t.name ? '' : t.name)}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors duration-150',
+                  selectedTeam === t.name
+                    ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                    : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                )}
+              >
+                <span>{t.name}</span>
+                <span className="font-mono text-[11px] opacity-80">{t.key_count}</span>
+              </button>
+            ))}
             <button
               type="button"
               onClick={() => setSelectedTeam(UNGROUPED_TEAM)}
@@ -507,7 +537,8 @@ export default function VKeys({
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {teams.map((t) => {
-              const active = selectedTeam === t.name
+              const isEditingThis = teamDrawerOpen && editingTeam?.name === t.name
+              const isFilteringThis = selectedTeam === t.name
               const hasBudget = t.budget_usd > 0
               const pct = hasBudget ? Math.min((t.spent_usd / t.budget_usd) * 100, 100) : 0
               const barColor =
@@ -522,19 +553,21 @@ export default function VKeys({
                   key={t.name}
                   className={cn(
                     'flex flex-col justify-between gap-3 p-4 transition-colors duration-150',
-                    active
+                    isEditingThis
                       ? 'border-[var(--e-primary)] bg-[var(--e-primary-soft)]'
-                      : 'hover:border-[var(--e-primary-ring)]',
+                      : isFilteringThis
+                        ? 'border-[var(--e-primary-ring)]'
+                        : 'hover:border-[var(--e-primary-ring)]',
                   )}
                 >
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => setSelectedTeam(active ? '' : t.name)}
+                    onClick={() => openEditTeam(t)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
-                        setSelectedTeam(active ? '' : t.name)
+                        openEditTeam(t)
                       }
                     }}
                     className="cursor-pointer text-left"
@@ -545,10 +578,10 @@ export default function VKeys({
                           {t.name}
                         </h3>
                         <p className="mt-0.5 truncate text-[12px] text-[var(--e-muted)]">
-                          {t.description || '点击筛选该团队下的虚拟 Key'}
+                          {t.description || '点击展开右侧抽屉编辑预算与模型范围'}
                         </p>
                       </div>
-                      <Badge tone={active ? 'primary' : 'outline'}>
+                      <Badge tone={isEditingThis ? 'primary' : 'outline'}>
                         {t.active_key_count}/{t.key_count} Key
                       </Badge>
                     </div>
@@ -595,29 +628,35 @@ export default function VKeys({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[var(--e-border)] pt-2.5">
-                    <div className="inline-flex items-center gap-1">
-                      <Button size="sm" variant="ghost" onClick={() => openCreateKey(t.name)}>
+                    <div className="inline-flex items-center gap-0.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="gap-1 px-2"
+                        onClick={() => openCreateKey(t.name)}
+                      >
                         <IconPlus size={13} />
                         <span>发 Key</span>
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => onInspectTeamUsage(t.name)}>
-                        <IconChart size={13} />
-                        <span>用量</span>
-                      </Button>
-                    </div>
-                    <div className="inline-flex items-center gap-1">
-                      <Button size="sm" variant="ghost" onClick={() => openEditTeam(t)}>
-                        编辑
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="text-[var(--e-danger)]"
-                        onClick={() => setConfirmDelTeam(t)}
+                        className="gap-1 px-2"
+                        onClick={() => onInspectTeamUsage(t.name)}
                       >
-                        删除
+                        <IconChart size={13} />
+                        <span>用量</span>
                       </Button>
                     </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="gap-0.5 px-2"
+                      onClick={() => openEditTeam(t)}
+                    >
+                      <span>配置</span>
+                      <IconChevronRight size={14} className="text-[var(--e-muted)]" />
+                    </Button>
                   </div>
                 </Card>
               )
@@ -690,104 +729,100 @@ export default function VKeys({
                     </td>
                   </tr>
                 ) : (
-                  filteredKeys.map((v) => (
-                    <tr key={v.app_name}>
-                      <td>
-                        {v.team_name ? (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTeam(v.team_name)}
-                            className="font-medium text-[var(--e-brand-deep)] hover:underline"
-                          >
-                            {v.team_name}
-                          </button>
-                        ) : (
-                          <span className="text-[13px] text-[var(--e-muted)]">未分组</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap font-mono text-[13px] font-medium text-[var(--e-text)]">
-                        {v.label || v.app_name}
-                      </td>
-                      <td>
-                        {v.purpose ? (
-                          <Badge tone={purposeTone(v.purpose)}>{v.purpose}</Badge>
-                        ) : (
-                          <span className="text-[12px] text-[var(--e-muted)]">—</span>
-                        )}
-                      </td>
-                      <td
-                        className="max-w-[116px] truncate whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]"
-                        title={v.key_prefix}
+                  filteredKeys.map((v) => {
+                    const active = editKeyTarget?.app_name === v.app_name
+                    return (
+                      <tr
+                        key={v.app_name}
+                        onClick={() => openEditKey(v)}
+                        className={cn('cursor-pointer', active && 'is-active')}
                       >
-                        {v.key_prefix}…
-                      </td>
-                      <td>
-                        <Badge tone={v.enabled ? 'success' : 'warning'}>
-                          {v.enabled ? '启用' : '禁用'}
-                        </Badge>
-                      </td>
-                      <td className="whitespace-nowrap font-mono text-[13px]">
-                        {v.budget_usd > 0 ? (
-                          <span className="text-[var(--e-text)]">
-                            {fmtUSD(v.budget_usd)}{' '}
-                            <span className="text-[12px] text-[var(--e-muted)]">
-                              / {PERIOD_LABELS[v.budget_period] ?? v.budget_period}
+                        <td className="whitespace-nowrap">
+                          {v.team_name ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setSelectedTeam(v.team_name)
+                              }}
+                              className="font-medium text-[var(--e-brand-deep)] hover:underline"
+                            >
+                              {v.team_name}
+                            </button>
+                          ) : (
+                            <span className="text-[13px] text-[var(--e-muted)]">未分组</span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap font-mono text-[13px] font-medium text-[var(--e-text)]">
+                          {v.label || v.app_name}
+                        </td>
+                        <td className="whitespace-nowrap">
+                          {v.purpose ? (
+                            <Badge tone={purposeTone(v.purpose)}>{v.purpose}</Badge>
+                          ) : (
+                            <span className="text-[12px] text-[var(--e-muted)]">—</span>
+                          )}
+                        </td>
+                        <td
+                          className="max-w-[112px] truncate whitespace-nowrap font-mono text-[12px] text-[var(--e-muted)]"
+                          title={v.key_prefix}
+                        >
+                          {v.key_prefix}…
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <Badge tone={v.enabled ? 'success' : 'warning'}>
+                            {v.enabled ? '启用' : '禁用'}
+                          </Badge>
+                        </td>
+                        <td className="whitespace-nowrap font-mono text-[13px]">
+                          {v.budget_usd > 0 ? (
+                            <span className="text-[var(--e-text)]">
+                              {fmtUSD(v.budget_usd)}{' '}
+                              <span className="text-[12px] text-[var(--e-muted)]">
+                                / {PERIOD_LABELS[v.budget_period] ?? v.budget_period}
+                              </span>
                             </span>
-                          </span>
-                        ) : (
-                          <span className="text-[var(--e-muted)]">不限</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap font-mono text-[13px]">
-                        {v.rpm_limit > 0 ? (
-                          <Badge tone="accent">{v.rpm_limit} RPM</Badge>
-                        ) : (
-                          <span className="text-[var(--e-muted)]">不限</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap text-[13px] text-[var(--e-muted)]">
-                        {fmtTime(v.last_used_at)}
-                      </td>
-                      <td className="num whitespace-nowrap">
-                        <div className="inline-flex items-center gap-0.5">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="gap-1 px-2"
-                            onClick={() => openLimitEdit(v)}
-                          >
-                            <IconSliders size={14} />
-                            <span>限额</span>
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="gap-1 px-2"
-                            onClick={() => openMetaEdit(v)}
-                          >
-                            <IconTag size={14} />
-                            <span>归属</span>
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="px-2"
-                            onClick={() => toggleKey(v)}
-                          >
-                            {v.enabled ? '禁用' : '启用'}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="px-2 text-[var(--e-danger)]"
-                            onClick={() => setConfirmDelKey(v)}
-                          >
-                            删除
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                          ) : (
+                            <span className="text-[var(--e-muted)]">不限</span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap font-mono text-[13px]">
+                          {v.rpm_limit > 0 ? (
+                            <Badge tone="accent">{v.rpm_limit} RPM</Badge>
+                          ) : (
+                            <span className="text-[var(--e-muted)]">不限</span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap text-[13px] text-[var(--e-muted)]">
+                          {fmtTime(v.last_used_at)}
+                        </td>
+                        <td
+                          className="num whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-0.5">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="px-2"
+                              onClick={() => toggleKey(v)}
+                            >
+                              {v.enabled ? '禁用' : '启用'}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="gap-0.5 px-2"
+                              onClick={() => openEditKey(v)}
+                            >
+                              <span>编辑</span>
+                              <IconChevronRight size={14} className="text-[var(--e-muted)]" />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })
                 )}
               </tbody>
             </table>
@@ -795,16 +830,28 @@ export default function VKeys({
         )}
       </section>
 
-      {/* 新建 / 编辑团队弹窗 */}
-      <Dialog
-        open={teamModalOpen}
+      {/* 右侧抽屉：新建 / 编辑团队 */}
+      <Drawer
+        open={teamDrawerOpen}
         title={editingTeam ? `编辑团队：${editingTeam.name}` : '新建团队'}
         description="团队用于归集多把不同用途的虚拟 Key，可设置团队共享周期预算与允许访问的路由/模型范围。"
-        maxWidth="max-w-lg"
-        onClose={() => setTeamModalOpen(false)}
+        width="max-w-[540px]"
+        onClose={() => setTeamDrawerOpen(false)}
+        footerLeft={
+          editingTeam ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-[var(--e-danger)]"
+              onClick={() => setConfirmDelTeam(editingTeam)}
+            >
+              删除团队
+            </Button>
+          ) : undefined
+        }
         footer={
           <>
-            <Button variant="outline" onClick={() => setTeamModalOpen(false)}>
+            <Button variant="outline" onClick={() => setTeamDrawerOpen(false)}>
               取消
             </Button>
             <Button onClick={submitTeam} disabled={busy}>
@@ -867,7 +914,7 @@ export default function VKeys({
                 </button>
               )}
             </div>
-            <div className="mt-2 flex max-h-[200px] flex-col gap-2.5 overflow-y-auto rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3">
+            <div className="mt-2 flex flex-col gap-3 rounded-lg border border-[var(--e-border)] bg-[var(--e-bg)] p-3.5">
               {routes.length > 0 && (
                 <div>
                   <p className="mb-1.5 text-[11px] font-semibold text-[var(--e-muted)]">虚拟路由</p>
@@ -961,13 +1008,14 @@ export default function VKeys({
           </div>
         </div>
         {teamErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{teamErr}</p>}
-      </Dialog>
+      </Drawer>
 
-      {/* 签发虚拟 Key 弹窗 */}
-      <Dialog
+      {/* 右侧抽屉：签发虚拟 Key */}
+      <Drawer
         open={createOpen}
         title="签发虚拟 Key"
         description="同团队内 Key 名称不重名即可（不同团队可各自拥有 prod / test）。重名签发会立即重置旧凭证。"
+        width="max-w-[500px]"
         onClose={() => setCreateOpen(false)}
         footer={
           <>
@@ -991,7 +1039,10 @@ export default function VKeys({
               ))}
             </Select>
           </Field>
-          <Field label="Key 名称" hint={vkTeam ? `完整标识将记为 ${vkTeam}/${vkLabel || 'prod'}` : '如 qa-bot'}>
+          <Field
+            label="Key 名称"
+            hint={vkTeam ? `完整标识将记为 ${vkTeam}/${vkLabel || 'prod'}` : '如 qa-bot'}
+          >
             <Input
               value={vkLabel}
               autoFocus
@@ -1036,10 +1087,7 @@ export default function VKeys({
             />
           </Field>
           <Field label="预算周期">
-            <Select
-              value={period}
-              onChange={(e) => setPeriod(e.target.value as BudgetPeriod)}
-            >
+            <Select value={period} onChange={(e) => setPeriod(e.target.value as BudgetPeriod)}>
               <option value="monthly">每月</option>
               <option value="daily">每日</option>
               <option value="total">累计</option>
@@ -1057,120 +1105,142 @@ export default function VKeys({
           </div>
         </div>
         {createErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{createErr}</p>}
-      </Dialog>
+      </Drawer>
 
-      {/* 配置限额弹窗 */}
-      <Dialog
-        open={limitTarget !== null}
-        title={`配置限额：${limitTarget?.app_name ?? ''}`}
-        description="实时调整单 Key 的周期预算与每分钟请求上限（与团队共享预算同时生效）。"
-        maxWidth="max-w-md"
-        onClose={() => setLimitTarget(null)}
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setLimitTarget(null)}>
-              取消
-            </Button>
-            <Button onClick={submitLimits} disabled={busy}>
-              {busy ? '保存中…' : '保存限额'}
-            </Button>
-          </>
-        }
-      >
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="单 Key 预算（USD）" hint="0 或留空 = 不限">
-            <Input
-              value={editBudget}
-              placeholder="0"
-              inputMode="decimal"
-              onChange={(e) => setEditBudget(e.target.value)}
-            />
-          </Field>
-          <Field label="预算周期">
-            <Select
-              value={editPeriod}
-              onChange={(e) => setEditPeriod(e.target.value as BudgetPeriod)}
-            >
-              <option value="monthly">每月</option>
-              <option value="daily">每日</option>
-              <option value="total">累计</option>
-            </Select>
-          </Field>
-          <div className="sm:col-span-2">
-            <Field label="速率上限（RPM）" hint="每分钟最大请求数，0 或留空 = 不限">
-              <Input
-                value={editRpm}
-                placeholder="0"
-                inputMode="numeric"
-                onChange={(e) => setEditRpm(e.target.value)}
-              />
-            </Field>
-          </div>
-        </div>
-        {limitErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{limitErr}</p>}
-      </Dialog>
-
-      {/* 调整归属与用途弹窗 */}
-      <Dialog
-        open={metaTarget !== null}
-        title={`调整归属：${metaTarget?.app_name ?? ''}`}
-        description="修改所属团队、团队内名称或细分用途标签，不会改变原有密钥值。"
-        maxWidth="max-w-md"
-        onClose={() => setMetaTarget(null)}
-        footer={
-          <>
-            <Button variant="outline" onClick={() => setMetaTarget(null)}>
-              取消
-            </Button>
-            <Button onClick={submitMeta} disabled={busy}>
-              {busy ? '保存中…' : '保存归属'}
-            </Button>
-          </>
-        }
-      >
-        <div className="grid gap-4">
-          <Field label="所属团队">
-            <Select value={metaTeam} onChange={(e) => setMetaTeam(e.target.value)}>
-              <option value="">未分组</option>
-              {teams.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="Key 名称">
-            <Input value={metaLabel} onChange={(e) => setMetaLabel(e.target.value)} />
-          </Field>
-          <Field label="细分用途标签">
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap gap-1.5">
-                {PURPOSE_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setMetaPurpose(preset)}
-                    className={cn(
-                      'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
-                      metaPurpose === preset
-                        ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
-                        : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
-                    )}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-              <Input
-                value={metaPurpose}
-                placeholder="留空表示不标用途"
-                onChange={(e) => setMetaPurpose(e.target.value)}
-              />
+      {/* 右侧抽屉：统一编辑虚拟 Key（归属用途 + 预算与速率限额） */}
+      <Drawer
+        open={editKeyTarget !== null}
+        title={`配置虚拟 Key：${editKeyTarget?.app_name ?? ''}`}
+        description="实时调整团队归属、用途标签、单 Key 周期预算与 RPM 上限，不会改变原有密钥值。"
+        width="max-w-[500px]"
+        onClose={() => setEditKeyApp(null)}
+        headerExtra={
+          editKeyTarget ? (
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <Badge tone={editKeyTarget.enabled ? 'success' : 'warning'}>
+                {editKeyTarget.enabled ? '启用中' : '已禁用'}
+              </Badge>
+              <span className="font-mono text-[var(--e-muted)]">
+                前缀：{editKeyTarget.key_prefix}…
+              </span>
             </div>
-          </Field>
+          ) : undefined
+        }
+        footerLeft={
+          editKeyTarget ? (
+            <>
+              <Button size="sm" variant="outline" onClick={() => toggleKey(editKeyTarget)}>
+                {editKeyTarget.enabled ? '禁用 Key' : '启用 Key'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-[var(--e-danger)]"
+                onClick={() => setConfirmDelKey(editKeyTarget)}
+              >
+                删除 Key
+              </Button>
+            </>
+          ) : undefined
+        }
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setEditKeyApp(null)}>
+              取消
+            </Button>
+            <Button onClick={submitEditKey} disabled={busy}>
+              {busy ? '保存中…' : '保存修改'}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-3.5">
+            <h4 className="text-[13px] font-semibold text-[var(--e-brand-deep)]">归属与用途</h4>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="所属团队">
+                <Select value={metaTeam} onChange={(e) => setMetaTeam(e.target.value)}>
+                  <option value="">未分组</option>
+                  {teams.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Key 名称">
+                <Input value={metaLabel} onChange={(e) => setMetaLabel(e.target.value)} />
+              </Field>
+              <div className="sm:col-span-2">
+                <Field label="细分用途标签">
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {PURPOSE_PRESETS.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setMetaPurpose(preset)}
+                          className={cn(
+                            'h-7 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-150',
+                            metaPurpose === preset
+                              ? 'border-[var(--e-primary)] bg-[var(--e-primary)] text-[var(--e-on-primary)]'
+                              : 'border-[var(--e-border)] bg-[var(--e-surface)] text-[var(--e-text)] hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)]',
+                          )}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                    <Input
+                      value={metaPurpose}
+                      placeholder="留空表示不标用途"
+                      onChange={(e) => setMetaPurpose(e.target.value)}
+                    />
+                  </div>
+                </Field>
+              </div>
+            </div>
+          </div>
+
+          <div className="border-t border-[var(--e-border)] pt-5">
+            <h4 className="mb-3.5 text-[13px] font-semibold text-[var(--e-brand-deep)]">
+              单 Key 预算与速率限额
+            </h4>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="单 Key 预算（USD）" hint="0 或留空 = 不限">
+                <Input
+                  value={editBudget}
+                  placeholder="0"
+                  inputMode="decimal"
+                  onChange={(e) => setEditBudget(e.target.value)}
+                />
+              </Field>
+              <Field label="预算周期">
+                <Select
+                  value={editPeriod}
+                  onChange={(e) => setEditPeriod(e.target.value as BudgetPeriod)}
+                >
+                  <option value="monthly">每月</option>
+                  <option value="daily">每日</option>
+                  <option value="total">累计</option>
+                </Select>
+              </Field>
+              <div className="sm:col-span-2">
+                <Field label="速率上限（RPM）" hint="每分钟最大请求数，0 或留空 = 不限">
+                  <Input
+                    value={editRpm}
+                    placeholder="0"
+                    inputMode="numeric"
+                    onChange={(e) => setEditRpm(e.target.value)}
+                  />
+                </Field>
+              </div>
+            </div>
+          </div>
+
+          {editKeyErr && <p className="text-[13px] text-[var(--e-danger)]">{editKeyErr}</p>}
         </div>
-        {metaErr && <p className="mt-3 text-[13px] text-[var(--e-danger)]">{metaErr}</p>}
-      </Dialog>
+      </Drawer>
 
       {/* 删除团队确认弹窗 */}
       <Dialog
@@ -1213,7 +1283,9 @@ export default function VKeys({
           </>
         }
       >
-        <p className="text-[13px] text-[var(--e-muted)]">若只是暂时停用，可使用“禁用”保留凭证记录。</p>
+        <p className="text-[13px] text-[var(--e-muted)]">
+          该操作不可撤销；如需临时停用，建议改为「禁用」以便日后恢复。
+        </p>
       </Dialog>
     </div>
   )

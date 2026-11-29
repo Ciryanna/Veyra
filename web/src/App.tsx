@@ -180,13 +180,86 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[var(--e-bg)] text-[var(--e-text)]">
-      <header className="sticky top-0 z-30 border-b border-[var(--e-border)] bg-[var(--e-surface)]">
-        <div className="mx-auto flex h-[52px] max-w-[1180px] items-center gap-4 px-4 sm:px-6">
+    <div className="min-h-screen bg-[var(--e-bg)] text-[var(--e-text)] md:flex">
+      {/* 桌面端固定左侧边栏 */}
+      <aside className="hidden w-[204px] shrink-0 border-r border-[var(--e-border)] bg-[var(--e-surface)] md:sticky md:top-0 md:flex md:h-screen md:flex-col">
+        <div className="flex h-[56px] items-center border-b border-[var(--e-border)] px-4">
           <button
             type="button"
             onClick={() => setTab('dashboard')}
-            className="flex shrink-0 items-center gap-2.5 rounded-md py-1 pr-1 text-left"
+            className="flex items-center gap-2.5 rounded-md py-1 text-left"
+          >
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--e-primary)] font-mono text-[13px] font-bold text-[var(--e-on-primary)]">
+              V
+            </span>
+            <div className="min-w-0">
+              <div className="text-[15px] font-bold leading-tight tracking-tight text-[var(--e-brand-deep)]">
+                Veyra
+              </div>
+              <div className="text-[11px] leading-tight text-[var(--e-muted)]">
+                BYOK 网关控制台
+              </div>
+            </div>
+          </button>
+        </div>
+
+        <nav aria-label="主导航" className="flex flex-1 flex-col gap-1 overflow-y-auto px-3 py-4">
+          <div className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-wider text-[var(--e-muted)]">
+            控制台
+          </div>
+          {TABS.map((t) => {
+            const Icon = t.icon
+            const active = tab === t.id
+            return (
+              <button
+                key={t.id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setTab(t.id)}
+                className={cn(
+                  'relative flex h-9 w-full items-center gap-2.5 rounded-md px-3 text-left text-[14px] transition-colors duration-150',
+                  active
+                    ? 'bg-[var(--e-primary-soft)] font-semibold text-[var(--e-primary)]'
+                    : 'font-medium text-[var(--e-muted)] hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]',
+                )}
+              >
+                {active && (
+                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full bg-[var(--e-primary)]" />
+                )}
+                <Icon size={16} className="shrink-0" />
+                <span className="truncate">{t.label}</span>
+              </button>
+            )
+          })}
+        </nav>
+
+        <div className="flex flex-col gap-1 border-t border-[var(--e-border)] p-3">
+          <button
+            type="button"
+            onClick={() => setDark(!dark)}
+            className="flex h-9 w-full items-center gap-2.5 rounded-md border border-[var(--e-border)] bg-[var(--e-surface)] px-3 text-[13px] font-medium text-[var(--e-text)] transition-colors duration-150 hover:border-[var(--e-primary-ring)] hover:bg-[var(--e-primary-soft)] hover:text-[var(--e-primary)]"
+          >
+            {dark ? <IconSun size={15} /> : <IconMoon size={15} />}
+            <span>{dark ? '切换浅色主题' : '切换紫夜主题'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            className="flex h-9 w-full items-center gap-2.5 rounded-md px-3 text-[13px] font-medium text-[var(--e-muted)] transition-colors duration-150 hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]"
+          >
+            <IconLogOut size={15} />
+            <span>退出登录</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* 移动端顶部导航 */}
+      <header className="sticky top-0 z-30 border-b border-[var(--e-border)] bg-[var(--e-surface)] md:hidden">
+        <div className="flex h-[50px] items-center justify-between px-4">
+          <button
+            type="button"
+            onClick={() => setTab('dashboard')}
+            className="flex items-center gap-2 text-left"
           >
             <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--e-primary)] font-mono text-[13px] font-bold text-[var(--e-on-primary)]">
               V
@@ -196,46 +269,20 @@ export default function App() {
             </span>
           </button>
 
-          <nav aria-label="主导航" className="hidden items-center gap-1 md:flex">
-            {TABS.map((t) => {
-              const Icon = t.icon
-              const active = tab === t.id
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  aria-current={active ? 'page' : undefined}
-                  onClick={() => setTab(t.id)}
-                  className={cn(
-                    'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[14px] font-medium transition-colors duration-150',
-                    active
-                      ? 'bg-[var(--e-primary-soft)] text-[var(--e-primary)]'
-                      : 'text-[var(--e-muted)] hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]',
-                  )}
-                >
-                  <Icon size={16} />
-                  <span>{t.label}</span>
-                </button>
-              )
-            })}
-          </nav>
-
-          <div className="ml-auto flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <Button variant="outline" size="sm" onClick={() => setDark(!dark)}>
               {dark ? <IconSun size={15} /> : <IconMoon size={15} />}
-              <span className="hidden sm:inline">{dark ? '浅色' : '紫夜'}</span>
+              <span>{dark ? '浅色' : '紫夜'}</span>
             </Button>
             <Button variant="ghost" size="sm" onClick={logout}>
               <IconLogOut size={15} />
-              <span className="hidden sm:inline">退出</span>
             </Button>
           </div>
         </div>
 
-        {/* 窄屏导航条：4 等分贴合 390px 宽度，避免出现滚动条 */}
         <nav
           aria-label="移动端导航"
-          className="grid grid-cols-4 gap-1 border-t border-[var(--e-border)] px-2 py-1.5 md:hidden"
+          className="grid grid-cols-4 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
         >
           {TABS.map((t) => {
             const Icon = t.icon
@@ -247,55 +294,57 @@ export default function App() {
                 aria-current={active ? 'page' : undefined}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  'inline-flex h-8 items-center justify-center gap-1 rounded-md px-1.5 text-[12px] font-medium transition-colors duration-150',
+                  'inline-flex h-8 items-center justify-center gap-1 rounded-md px-1 text-[11.5px] font-medium transition-colors duration-150',
                   active
                     ? 'bg-[var(--e-primary-soft)] text-[var(--e-primary)]'
                     : 'text-[var(--e-muted)] hover:bg-[var(--e-subtle)] hover:text-[var(--e-text)]',
                 )}
               >
-                <Icon size={14} />
-                <span className="truncate">{t.label}</span>
+                <Icon size={13} className="shrink-0" />
+                <span className="whitespace-nowrap">{t.label}</span>
               </button>
             )
           })}
         </nav>
       </header>
 
-      <main className="mx-auto max-w-[1180px] px-4 py-6 sm:px-6">
-        {fatal && (
-          <div className="mb-5">
-            <Alert
-              tone="danger"
-              title="请求失败"
-              action={
-                <Button size="sm" variant="ghost" onClick={() => setFatal('')}>
-                  关闭
-                </Button>
-              }
-            >
-              {fatal}
-            </Alert>
-          </div>
-        )}
+      <div className="min-w-0 flex-1">
+        <main className="mx-auto w-full max-w-[1200px] px-4 py-6 sm:px-6">
+          {fatal && (
+            <div className="mb-5">
+              <Alert
+                tone="danger"
+                title="请求失败"
+                action={
+                  <Button size="sm" variant="ghost" onClick={() => setFatal('')}>
+                    关闭
+                  </Button>
+                }
+              >
+                {fatal}
+              </Alert>
+            </div>
+          )}
 
-        {tab === 'dashboard' && (
-          <Dashboard
-            teamFilter={dashboardTeam}
-            onTeamFilterChange={setDashboardTeam}
-            onError={onApiError}
-            onNotify={onNotify}
-          />
-        )}
-        {tab === 'vkeys' && (
-          <VKeys
-            onError={onApiError}
-            onNotify={onNotify}
-            onInspectTeamUsage={onInspectTeamUsage}
-          />
-        )}
-        {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
-        {tab === 'routes' && <Routes onError={onApiError} onNotify={onNotify} />}
-      </main>
+          {tab === 'dashboard' && (
+            <Dashboard
+              teamFilter={dashboardTeam}
+              onTeamFilterChange={setDashboardTeam}
+              onError={onApiError}
+              onNotify={onNotify}
+            />
+          )}
+          {tab === 'vkeys' && (
+            <VKeys
+              onError={onApiError}
+              onNotify={onNotify}
+              onInspectTeamUsage={onInspectTeamUsage}
+            />
+          )}
+          {tab === 'providers' && <Providers onError={onApiError} onNotify={onNotify} />}
+          {tab === 'routes' && <Routes onError={onApiError} onNotify={onNotify} />}
+        </main>
+      </div>
 
       <Toast message={toast} onClose={() => setToast('')} />
     </div>
