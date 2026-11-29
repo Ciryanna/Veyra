@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,18 +20,64 @@ const (
 var ErrTeamNotFound = errors.New("团队不存在")
 
 // Team 表示一个业务团队或应用组，旗下可签发多把不同用途（如 prod/test/dev）的虚拟 Key，
-// 并支持可选的团队级共享周期预算。
+// 并支持可选的团队级共享周期预算与允许访问的路由/模型范围。
 type Team struct {
 	ID             int64
 	Name           string
 	Description    string
-	BudgetNano     int64  // 团队共享周期预算上限（nanoUSD）；0 = 不限
-	BudgetPeriod   string // "total" | "daily" | "monthly"
-	KeyCount       int64  // 旗下虚拟 Key 总数（ListTeams 填充）
-	ActiveKeyCount int64  // 旗下启用中的虚拟 Key 数量
-	SpentNano      int64  // 当前预算周期累计已用（nanoUSD）
+	BudgetNano     int64    // 团队共享周期预算上限（nanoUSD）；0 = 不限
+	BudgetPeriod   string   // "total" | "daily" | "monthly"
+	AllowedModels  []string // 允许访问的路由名、provider/model 或 provider/*；空 = 不限
+	KeyCount       int64    // 旗下虚拟 Key 总数（ListTeams 填充）
+	ActiveKeyCount int64    // 旗下启用中的虚拟 Key 数量
+	SpentNano      int64    // 当前预算周期累计已用（nanoUSD）
 	CreatedAt      int64
 	UpdatedAt      int64
+}
+
+// NormalizeAllowedModels 去重、清理团队允许访问的路由/模型规则。
+func NormalizeAllowedModels(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(list))
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		s := strings.TrimSpace(item)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalAllowedModels(list []string) string {
+	norm := NormalizeAllowedModels(list)
+	if len(norm) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func parseAllowedModels(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil
+	}
+	return NormalizeAllowedModels(list)
 }
 
 func validateTeamName(name string) (string, error) {
@@ -64,21 +111,24 @@ func (s *Store) UpsertTeam(ctx context.Context, t Team) (Team, error) {
 	t.Name = name
 	t.Description = strings.TrimSpace(t.Description)
 	t.BudgetPeriod = period
+	t.AllowedModels = NormalizeAllowedModels(t.AllowedModels)
+	allowedJSON := marshalAllowedModels(t.AllowedModels)
 	if t.CreatedAt == 0 {
 		t.CreatedAt = now
 	}
 	t.UpdatedAt = now
 
 	err = s.q.QueryRowContext(ctx, `
-		INSERT INTO teams (name, description, budget_nano, budget_period, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO teams (name, description, budget_nano, budget_period, allowed_models, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			description = excluded.description,
 			budget_nano = excluded.budget_nano,
 			budget_period = excluded.budget_period,
+			allowed_models = excluded.allowed_models,
 			updated_at = excluded.updated_at
 		RETURNING id, created_at, updated_at`,
-		t.Name, t.Description, t.BudgetNano, t.BudgetPeriod, t.CreatedAt, t.UpdatedAt,
+		t.Name, t.Description, t.BudgetNano, t.BudgetPeriod, allowedJSON, t.CreatedAt, t.UpdatedAt,
 	).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return Team{}, fmt.Errorf("upsert team %s: %w", t.Name, err)
@@ -157,23 +207,25 @@ func (s *Store) RenameTeam(ctx context.Context, oldName, newName string) (Team, 
 // GetTeamByName 按名称查询团队。
 func (s *Store) GetTeamByName(ctx context.Context, name string) (Team, error) {
 	var t Team
+	var allowedRaw string
 	err := s.q.QueryRowContext(ctx, `
-		SELECT id, name, description, budget_nano, budget_period, created_at, updated_at
+		SELECT id, name, description, budget_nano, budget_period, allowed_models, created_at, updated_at
 		FROM teams WHERE name = ?`, strings.TrimSpace(name),
-	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &t.CreatedAt, &t.UpdatedAt)
+	).Scan(&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Team{}, ErrTeamNotFound
 	}
 	if err != nil {
 		return Team{}, fmt.Errorf("查 team %s: %w", name, err)
 	}
+	t.AllowedModels = parseAllowedModels(allowedRaw)
 	return t, nil
 }
 
 // ListTeams 列出所有团队，附带旗下 Key 计数与当前预算周期已用成本。
 func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT t.id, t.name, t.description, t.budget_nano, t.budget_period,
+		SELECT t.id, t.name, t.description, t.budget_nano, t.budget_period, t.allowed_models,
 			t.created_at, t.updated_at,
 			COUNT(v.id) AS key_count,
 			COALESCE(SUM(CASE WHEN v.enabled = 1 THEN 1 ELSE 0 END), 0) AS active_key_count
@@ -187,13 +239,15 @@ func (s *Store) ListTeams(ctx context.Context) ([]Team, error) {
 	var out []Team
 	for rows.Next() {
 		var t Team
+		var allowedRaw string
 		if err := rows.Scan(
-			&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod,
+			&t.ID, &t.Name, &t.Description, &t.BudgetNano, &t.BudgetPeriod, &allowedRaw,
 			&t.CreatedAt, &t.UpdatedAt, &t.KeyCount, &t.ActiveKeyCount,
 		); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		t.AllowedModels = parseAllowedModels(allowedRaw)
 		out = append(out, t)
 	}
 	if err := rows.Err(); err != nil {

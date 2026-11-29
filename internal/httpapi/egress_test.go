@@ -40,6 +40,11 @@ func newEgressTopology(t *testing.T) (primary, egress *gateway, nodeKey string) 
 	}); err != nil {
 		t.Fatalf("登记占位 provider: %v", err)
 	}
+	for _, mName := range []string{"fake-chat", "gpt-5"} {
+		if _, err := st.UpsertModel(t.Context(), store.ModelInput{Provider: "fake", Name: mName}); err != nil {
+			t.Fatalf("primary 登记 fake 白名单模型: %v", err)
+		}
+	}
 	// 一个 domestic provider 验证"国内直连不受改道影响"。
 	if _, err := st.UpsertProvider(t.Context(), store.Provider{
 		Name: "local", Kind: "openai-compat",
@@ -47,6 +52,9 @@ func newEgressTopology(t *testing.T) (primary, egress *gateway, nodeKey string) 
 		Region: "domestic", Enabled: true,
 	}); err != nil {
 		t.Fatalf("登记 local provider: %v", err)
+	}
+	if _, err := st.UpsertModel(t.Context(), store.ModelInput{Provider: "local", Name: "any-model"}); err != nil {
+		t.Fatalf("登记 local 白名单模型: %v", err)
 	}
 
 	srv := httptest.NewServer(httpapi.New(httpapi.Options{
@@ -146,12 +154,18 @@ func TestEgressRoutingSystemOne(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("egress 登记 systemone: %v", err)
 	}
+	if _, err := egress.st.UpsertModel(t.Context(), store.ModelInput{Provider: "typesafe", Name: "jev-latest"}); err != nil {
+		t.Fatalf("egress 登记 systemone 白名单模型: %v", err)
+	}
 	if _, err := primary.st.UpsertProvider(t.Context(), store.Provider{
 		Name: "typesafe", Kind: "systemone",
 		BaseURL: "http://placeholder.invalid/v1", APIKey: "placeholder",
 		Region: "overseas", Enabled: true,
 	}); err != nil {
 		t.Fatalf("primary 登记占位 systemone: %v", err)
+	}
+	if _, err := primary.st.UpsertModel(t.Context(), store.ModelInput{Provider: "typesafe", Name: "jev-latest"}); err != nil {
+		t.Fatalf("primary 登记 systemone 白名单模型: %v", err)
 	}
 
 	key := primary.newVKey("app-jev")

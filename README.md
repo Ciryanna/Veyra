@@ -58,8 +58,10 @@ veyra serve                                启动网关
 veyra provider add --name N --kind K --base-url U --api-key K [--region R]
 veyra provider list|enable|disable|remove
 veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
-veyra model list|remove
-veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly]
+veyra model list|enable|disable|remove
+veyra route add --name N [--kind K] [--strategy priority|weighted] [--desc D] --target P/M[:prio[:weight]]
+veyra route list|enable|disable|remove
+veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly] [--allow R1,R2]
 veyra team list|remove
 veyra vkey add --app A [--team T] [--purpose P] [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
 veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]

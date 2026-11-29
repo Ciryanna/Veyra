@@ -127,12 +127,43 @@ export interface ModelInput {
 
 export type BudgetPeriod = 'monthly' | 'daily' | 'total'
 
+export type RouteStrategy = 'priority' | 'weighted'
+
+export interface RouteTargetRow {
+  provider: string
+  model_name: string
+  priority: number
+  weight: number
+  enabled: boolean
+}
+
+export interface RouteRow {
+  id: number
+  name: string
+  kind: string
+  strategy: RouteStrategy
+  description: string
+  enabled: boolean
+  targets: RouteTargetRow[]
+  created_at: number
+  updated_at: number
+}
+
+export interface RouteInput {
+  name: string
+  kind: string
+  strategy: RouteStrategy
+  description: string
+  targets: RouteTargetRow[]
+}
+
 export interface TeamRow {
   id: number
   name: string
   description: string
   budget_usd: number
   budget_period: BudgetPeriod
+  allowed_models: string[]
   key_count: number
   active_key_count: number
   spent_usd: number
@@ -146,6 +177,7 @@ export interface TeamInput {
   description: string
   budget_usd: number
   budget_period: BudgetPeriod
+  allowed_models: string[]
 }
 
 export interface VKeyRow {

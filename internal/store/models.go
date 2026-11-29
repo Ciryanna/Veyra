@@ -108,12 +108,24 @@ func (s *Store) GetModel(ctx context.Context, providerName, name string) (Model,
 // ListModels 供 /v1/models 与 CLI：仅 enabled provider 的 enabled 模型。
 // 对外 id 是 "provider/model"，与请求里的写法一致。
 func (s *Store) ListModels(ctx context.Context) ([]Model, error) {
-	rows, err := s.q.QueryContext(ctx, `
+	return s.listModels(ctx, true)
+}
+
+// ListAllModels 含 disabled 模型与 disabled provider 下的模型，供管理端白名单配置页展示与启停。
+func (s *Store) ListAllModels(ctx context.Context) ([]Model, error) {
+	return s.listModels(ctx, false)
+}
+
+func (s *Store) listModels(ctx context.Context, enabledOnly bool) ([]Model, error) {
+	q := `
 		SELECT m.id, m.provider_id, p.name, m.name, m.upstream_model,
 			m.price_in_nano, m.price_out_nano, m.enabled
-		FROM models m JOIN providers p ON p.id = m.provider_id
-		WHERE p.enabled = 1 AND m.enabled = 1
-		ORDER BY p.name, m.name`)
+		FROM models m JOIN providers p ON p.id = m.provider_id`
+	if enabledOnly {
+		q += ` WHERE p.enabled = 1 AND m.enabled = 1`
+	}
+	q += ` ORDER BY p.name, m.name`
+	rows, err := s.q.QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("列 models: %w", err)
 	}

@@ -196,13 +196,22 @@
 
 /* Elwina 规范原生表格、选择框与提示条样式 */
 .e-select-arrow {
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
   padding-right: 32px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%2367676F' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;
+  background-size: 12px 12px;
+}
+
+.e-select-arrow::-ms-expand {
+  display: none;
+}
+
+.e-select-arrow::picker-icon {
+  display: none;
 }
 
 .dark .e-select-arrow {
@@ -224,7 +233,7 @@
 
 .e-table th,
 .e-table td {
-  padding: 10px 12px;
+  padding: 9px 10px;
   text-align: left;
   border-bottom: 1px solid var(--e-border);
 }

@@ -60,6 +60,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runProvider(ctx, st, args[1:], stdout)
 	case "model":
 		return runModel(ctx, st, args[1:], stdout)
+	case "route":
+		return runRoute(ctx, st, args[1:], stdout)
 	case "team":
 		return runTeam(ctx, st, args[1:], stdout)
 	case "vkey":
@@ -82,8 +84,10 @@ func printUsage(w io.Writer) {
   veyra provider add --name N [--kind K] --base-url U [--api-key K] [--region R]
   veyra provider list|enable|disable|remove
   veyra model add --provider P --name N [--upstream U] [--price-in F] [--price-out F]
-  veyra model list|remove
-  veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly]
+  veyra model list|enable|disable|remove
+  veyra route add --name N [--kind K] [--strategy priority|weighted] [--desc D] --target P/M[:prio[:weight]]
+  veyra route list|enable|disable|remove
+  veyra team add --name N [--desc D] [--budget-usd F] [--budget-period total|daily|monthly] [--allow R1,R2]
   veyra team list|remove
   veyra vkey add --app A [--team T] [--purpose P] [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
   veyra vkey limit --app A [--budget-usd F] [--budget-period total|daily|monthly] [--rpm N]
@@ -264,6 +268,18 @@ func runModel(ctx context.Context, st *store.Store, args []string, stdout io.Wri
 		}
 		return tw.Flush()
 
+	case "enable", "disable":
+		fs := flag.NewFlagSet("model "+args[0], flag.ContinueOnError)
+		prov := fs.String("provider", "", "provider 名")
+		name := fs.String("name", "", "模型名")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*prov) == "" || strings.TrimSpace(*name) == "" {
+			return fmt.Errorf("--provider 与 --name 必填")
+		}
+		return st.SetModelEnabled(ctx, strings.TrimSpace(*prov), strings.TrimSpace(*name), args[0] == "enable")
+
 	case "remove":
 		fs := flag.NewFlagSet("model remove", flag.ContinueOnError)
 		prov := fs.String("provider", "", "provider 名")
@@ -281,6 +297,109 @@ func runModel(ctx context.Context, st *store.Store, args []string, stdout io.Wri
 	}
 }
 
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringListFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			*s = append(*s, p)
+		}
+	}
+	return nil
+}
+
+func runRoute(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("route 需要子命令: add|list|enable|disable|remove")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("route add", flag.ContinueOnError)
+		name := fs.String("name", "", "虚拟路由名（如 cn-deepseek、free）")
+		kind := fs.String("kind", "openai-compat", "协议类型: openai-compat|anthropic|gemini|systemone")
+		strategy := fs.String("strategy", "priority", "路由策略: priority|weighted")
+		desc := fs.String("desc", "", "路由备注")
+		var rawTargets stringListFlag
+		fs.Var(&rawTargets, "target", "候选目标 P/M[:priority[:weight]]（可多次指定或逗号分隔）")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" || len(rawTargets) == 0 {
+			return fmt.Errorf("--name 与至少一个 --target 必填")
+		}
+		targets := make([]store.RouteTarget, 0, len(rawTargets))
+		for i, spec := range rawTargets {
+			prov, rest, ok := strings.Cut(spec, "/")
+			if !ok || prov == "" || rest == "" {
+				return fmt.Errorf("无效 --target %q，格式应为 provider/model[:priority[:weight]]", spec)
+			}
+			parts := strings.Split(rest, ":")
+			modelName := parts[0]
+			prio := i + 1
+			weight := 1
+			if len(parts) >= 2 && parts[1] != "" {
+				n, err := strconv.Atoi(parts[1])
+				if err != nil || n <= 0 {
+					return fmt.Errorf("无效 priority %q", parts[1])
+				}
+				prio = n
+			}
+			if len(parts) >= 3 && parts[2] != "" {
+				n, err := strconv.Atoi(parts[2])
+				if err != nil || n <= 0 {
+					return fmt.Errorf("无效 weight %q", parts[2])
+				}
+				weight = n
+			}
+			targets = append(targets, store.RouteTarget{
+				ProviderName: prov, ModelName: modelName, Priority: prio, Weight: weight, Enabled: true,
+			})
+		}
+		rt, err := st.UpsertRoute(ctx, store.Route{
+			Name: *name, Kind: *kind, Strategy: *strategy, Description: *desc, Targets: targets,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "已配置路由 %s (%s, %s, %d 个目标)\n", rt.Name, rt.Kind, rt.Strategy, len(rt.Targets))
+		return nil
+
+	case "list":
+		routes, err := st.ListRoutes(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "ROUTE\tKIND\tSTRATEGY\tENABLED\tTARGETS")
+		for _, rt := range routes {
+			ts := make([]string, len(rt.Targets))
+			for i, t := range rt.Targets {
+				ts[i] = fmt.Sprintf("%s/%s(p%d,w%d)", t.ProviderName, t.ModelName, t.Priority, t.Weight)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", rt.Name, rt.Kind, rt.Strategy, rt.Enabled, strings.Join(ts, " -> "))
+		}
+		return tw.Flush()
+
+	case "enable", "disable":
+		name, err := parseTargetArg("route "+args[0], "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra route %s <name> 或 --name <name>", args[0])
+		}
+		return st.SetRouteEnabled(ctx, name, args[0] == "enable")
+
+	case "remove":
+		name, err := parseTargetArg("route remove", "name", args[1:])
+		if err != nil {
+			return fmt.Errorf("用法: veyra route remove <name> 或 --name <name>")
+		}
+		return st.DeleteRoute(ctx, name)
+
+	default:
+		return fmt.Errorf("未知 route 子命令 %q", args[0])
+	}
+}
+
 func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("team 需要子命令: add|list|remove")
@@ -292,6 +411,8 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 		desc := fs.String("desc", "", "团队备注说明")
 		budgetUSD := fs.Float64("budget-usd", 0, "团队共享周期预算上限（美元，0=不限）")
 		budgetPeriod := fs.String("budget-period", "monthly", "预算周期: total|daily|monthly")
+		var allow stringListFlag
+		fs.Var(&allow, "allow", "允许访问的路由或模型（逗号分隔，空=不限，如 free,cn-deepseek,deepseek/*）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -299,10 +420,11 @@ func runTeam(ctx context.Context, st *store.Store, args []string, stdout io.Writ
 			return fmt.Errorf("--name 必填")
 		}
 		t, err := st.UpsertTeam(ctx, store.Team{
-			Name:         *name,
-			Description:  *desc,
-			BudgetNano:   store.USDToNano(*budgetUSD),
-			BudgetPeriod: *budgetPeriod,
+			Name:          *name,
+			Description:   *desc,
+			BudgetNano:    store.USDToNano(*budgetUSD),
+			BudgetPeriod:  *budgetPeriod,
+			AllowedModels: []string(allow),
 		})
 		if err != nil {
 			return err
