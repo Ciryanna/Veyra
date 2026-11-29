@@ -2,21 +2,75 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 设计令牌沿用 Ciryanna 的 HSL 体系（亮暗双主题），主色相改为 199：
-   Veyra 是数据密集的网关仪表盘，青蓝比紫更"基础设施"。 */
+/* 遵循 elwina-design/tokens.css（v1.1-20261116）：
+   平面、1px 边线分层、阴影仅给浮层；浅色白净、深色「紫夜」。
+   屏幕主色亮紫 #8B0FA3，强调色青 #0891B2，墨紫 #632E62。 */
 @layer base {
   :root {
-    --background: 210 20% 98%;
-    --foreground: 212 30% 12%;
+    --e-ink: #632E62;
+    --e-purple: #8B0FA3;
+    --e-cyan: #0891B2;
+    --e-cyan-text: #00718D;
+
+    --e-bg: #F7F7F8;
+    --e-surface: #FFFFFF;
+    --e-subtle: #EFEFF0;
+    --e-border: #DFDFE2;
+    --e-muted: #67676F;
+    --e-text: #1C1C21;
+
+    --e-primary: #8B0FA3;
+    --e-primary-hover: #640576;
+    --e-on-primary: #FFFFFF;
+    --e-primary-soft: #FDF3FF;
+    --e-primary-ring: #D986EA;
+
+    --e-accent: #0891B2;
+    --e-accent-hover: #00718D;
+    --e-on-accent: #FFFFFF;
+    --e-accent-soft: #EEF9FD;
+    --e-brand-deep: #632E62;
+
+    --e-success: #1B9D4A;
+    --e-warning: #DB7706;
+    --e-danger: #DC2626;
+    --e-info: #0891B2;
+
+    /* 明快八色：屏幕图表数据系列（严格按序取用） */
+    --e-chart-1: #8B0FA3;
+    --e-chart-2: #0891B2;
+    --e-chart-3: #DA5E0B;
+    --e-chart-4: #E46AA8;
+    --e-chart-5: #B88A00;
+    --e-chart-6: #9C4A3A;
+    --e-chart-7: #4F5BD5;
+    --e-chart-8: #2E9E5B;
+
+    /* 沉稳系列：多分类标签（不用于图表数据系列） */
+    --e-series-teal: #1F7F7D;
+    --e-series-purple: #806496;
+    --e-series-rose: #A75F70;
+    --e-series-green: #5C7A5A;
+
+    --e-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    --e-font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, "Sarasa Mono SC", monospace;
+
+    --e-shadow-sm: 0 1px 2px 0 rgb(10 10 11 / 0.06);
+    --e-shadow-md: 0 4px 12px -2px rgb(10 10 11 / 0.12);
+    --e-shadow-lg: 0 12px 28px -6px rgb(10 10 11 / 0.20);
+
+    /* shadcn / Tailwind 变量映射 */
+    --background: 240 6% 97%;
+    --foreground: 240 8% 12%;
     --card: 0 0% 100%;
-    --card-foreground: 212 30% 12%;
-    --primary: 199 89% 34%;
+    --card-foreground: 240 8% 12%;
+    --primary: 290 83% 35%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 212 16% 94%;
-    --secondary-foreground: 212 30% 12%;
-    --muted: 212 16% 94%;
-    --muted-foreground: 212 12% 44%;
-    --accent: 199 89% 40%;
+    --secondary: 240 5% 94%;
+    --secondary-foreground: 240 8% 12%;
+    --muted: 240 5% 94%;
+    --muted-foreground: 240 4% 42%;
+    --accent: 192 91% 36%;
     --accent-foreground: 0 0% 100%;
     --destructive: 0 72% 51%;
     --destructive-foreground: 0 0% 100%;
@@ -24,54 +78,179 @@
     --success-foreground: 0 0% 100%;
     --warning: 32 95% 44%;
     --warning-foreground: 0 0% 100%;
-    --border: 212 16% 88%;
-    --input: 212 16% 88%;
-    --ring: 199 80% 55%;
+    --border: 240 6% 88%;
+    --input: 240 6% 88%;
+    --ring: 290 70% 72%;
+    --brand-deep: 301 36% 28%;
     --radius: 0.5rem;
-    --shadow-sm: 0 1px 2px 0 hsl(212 30% 4% / 0.06);
-    --shadow-md: 0 4px 12px -2px hsl(212 30% 4% / 0.12);
-    --shadow-lg: 0 12px 28px -6px hsl(212 30% 4% / 0.2);
   }
+
+  /* 深色主题「紫夜」 */
   .dark {
-    --background: 214 24% 8%;
-    --foreground: 210 24% 95%;
-    --card: 214 20% 12%;
-    --card-foreground: 210 24% 95%;
-    --primary: 199 85% 55%;
-    --primary-foreground: 214 50% 10%;
-    --secondary: 214 18% 18%;
-    --secondary-foreground: 210 24% 95%;
-    --muted: 214 18% 18%;
-    --muted-foreground: 210 14% 66%;
-    --accent: 199 80% 58%;
-    --accent-foreground: 214 50% 10%;
-    --destructive: 0 75% 58%;
+    color-scheme: dark;
+    --e-bg: #1C141F;
+    --e-surface: #261D2A;
+    --e-subtle: #312636;
+    --e-border: #3B313F;
+    --e-muted: #B49DBE;
+    --e-text: #F4EFF5;
+
+    --e-primary: #D847F5;
+    --e-primary-hover: #E57CF8;
+    --e-on-primary: #2A0F30;
+    --e-primary-soft: #3A1F42;
+    --e-primary-ring: #E57CF8;
+
+    --e-accent: #34CEF4;
+    --e-accent-hover: #7ADDF7;
+    --e-on-accent: #06222B;
+    --e-accent-soft: #14343D;
+    --e-cyan-text: #34CEF4;
+    --e-brand-deep: #C37CDE;
+
+    --e-success: #2FDA6E;
+    --e-warning: #F38C16;
+    --e-danger: #E64C4C;
+    --e-info: #34CEF4;
+
+    --e-chart-1: #AE29C9;
+    --e-chart-2: #12A3C8;
+    --e-chart-3: #E76921;
+    --e-chart-4: #DC63A1;
+    --e-chart-5: #B69000;
+    --e-chart-6: #BC4A41;
+    --e-chart-7: #6F81FF;
+    --e-chart-8: #3FAC68;
+
+    --e-shadow-sm: 0 1px 2px 0 rgb(8 3 10 / 0.4);
+    --e-shadow-md: 0 4px 12px -2px rgb(8 3 10 / 0.55);
+    --e-shadow-lg: 0 12px 28px -6px rgb(8 3 10 / 0.65);
+
+    --background: 283 22% 10%;
+    --foreground: 283 25% 95%;
+    --card: 283 18% 14%;
+    --card-foreground: 283 25% 95%;
+    --primary: 290 90% 62%;
+    --primary-foreground: 283 50% 12%;
+    --secondary: 283 18% 18%;
+    --secondary-foreground: 283 25% 95%;
+    --muted: 283 18% 18%;
+    --muted-foreground: 283 20% 68%;
+    --accent: 192 90% 58%;
+    --accent-foreground: 283 50% 12%;
+    --destructive: 0 75% 60%;
     --destructive-foreground: 0 0% 100%;
     --success: 142 70% 52%;
-    --success-foreground: 214 50% 10%;
+    --success-foreground: 283 50% 12%;
     --warning: 32 90% 52%;
-    --warning-foreground: 214 50% 10%;
-    --border: 214 14% 22%;
-    --input: 214 14% 22%;
-    --ring: 199 80% 60%;
-    color-scheme: dark;
+    --warning-foreground: 283 50% 12%;
+    --border: 283 12% 22%;
+    --input: 283 12% 22%;
+    --ring: 290 85% 70%;
+    --brand-deep: 283 60% 68%;
   }
+
   * {
-    @apply border-border;
+    border-color: var(--e-border);
+    box-sizing: border-box;
   }
+
   body {
-    @apply bg-background text-foreground antialiased;
-    font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
-      'PingFang SC', 'Microsoft YaHei', sans-serif;
+    background-color: var(--e-bg);
+    color: var(--e-text);
+    font-family: var(--e-font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    margin: 0;
   }
+
+  ::selection {
+    background: color-mix(in srgb, var(--e-primary) 18%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--e-primary-ring);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
+
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
   }
   ::-webkit-scrollbar-thumb {
-    @apply rounded-full bg-muted-foreground/25;
+    background: color-mix(in srgb, var(--e-muted) 32%, transparent);
+    border-radius: 999px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
+}
+
+/* Elwina 规范原生表格、选择框与提示条样式 */
+.e-select-arrow {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%2367676F' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+
+.dark .e-select-arrow {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23B49DBE' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
+}
+
+.e-table-wrap {
+  border: 1px solid var(--e-border);
+  border-radius: 8px;
+  overflow-x: auto;
+  background: var(--e-surface);
+}
+
+.e-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.e-table th,
+.e-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--e-border);
+}
+
+.e-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--e-muted);
+  background: var(--e-subtle);
+  white-space: nowrap;
+}
+
+.e-table tbody tr {
+  transition: background-color 150ms;
+}
+
+.e-table tbody tr:hover {
+  background: var(--e-primary-soft);
+}
+
+.e-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.e-table th.num,
+.e-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }

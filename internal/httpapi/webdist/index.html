@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Veyra</title>
-    <script type="module" crossorigin src="/assets/index-C8HDErA2.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-DsV55coE.css">
+    <title>Veyra 控制台</title>
+    <script>
+      try {
+        if (localStorage.getItem('veyra_theme') === 'dark') {
+          document.documentElement.classList.add('dark')
+        }
+      } catch {}
+    </script>
+    <script type="module" crossorigin src="/assets/index-D_EyBJFK.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-D55-pGTn.css">
   </head>
   <body>
     <div id="root"></div>

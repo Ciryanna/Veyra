@@ -1,5 +1,5 @@
-// 管理端 API 封装。令牌存 localStorage（自用网关，浏览器即信任边界；
-// 令牌本身仍只经 Header 传输，不进 URL——URL 会进代理日志）。
+// 管理端 API 封装。令牌存 localStorage（做好读取兜底；
+// 令牌本身只经 Header 传输，绝不进 URL）。
 const TOKEN_KEY = 'veyra_admin_token'
 
 export class ApiError extends Error {
@@ -11,15 +11,38 @@ export class ApiError extends Error {
 }
 
 export function getToken(): string {
-  return localStorage.getItem(TOKEN_KEY) ?? ''
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
 }
 
 export function setToken(t: string) {
-  localStorage.setItem(TOKEN_KEY, t)
+  try {
+    localStorage.setItem(TOKEN_KEY, t)
+  } catch {
+    /* 隐私模式或存储受限时忽略 */
+  }
 }
 
 export function clearToken() {
-  localStorage.removeItem(TOKEN_KEY)
+  try {
+    localStorage.removeItem(TOKEN_KEY)
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function parseErrorMessage(text: string, fallback: string): string {
+  try {
+    const parsed = JSON.parse(text)
+    if (typeof parsed.error === 'string') return parsed.error
+    if (parsed.error && typeof parsed.error.message === 'string') return parsed.error.message
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  return fallback
 }
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -33,16 +56,31 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   })
   const text = await res.text()
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
-    try {
-      const parsed = JSON.parse(text)
-      msg = parsed.error ?? parsed.error?.message ?? msg
-    } catch {
-      /* 非 JSON 错误体，保留状态码信息 */
-    }
-    throw new ApiError(res.status, msg)
+    throw new ApiError(res.status, parseErrorMessage(text, `HTTP ${res.status}`))
   }
   return JSON.parse(text) as T
+}
+
+// 导出 CSV：经 Authorization Header 拉取并触发本地下载，令牌绝不暴露在 URL。
+export async function downloadUsageCSV(since: string): Promise<void> {
+  const qs = new URLSearchParams({ format: 'csv' })
+  if (since) qs.set('since', since)
+  const res = await fetch(`/admin/api/usage/export?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${getToken()}` },
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new ApiError(res.status, parseErrorMessage(text, `导出失败（HTTP ${res.status}）`))
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = since ? `veyra-usage-${since}.csv` : 'veyra-usage-all.csv'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 // ---- 类型（与 internal/httpapi/admin.go 一一对应）----
@@ -75,7 +113,6 @@ export interface ModelRow {
   price_out_per_mtok: number
 }
 
-// 价格输入：0/空 = 保留原价（后端"非零即更新"约定）。
 export interface ModelInput {
   provider: string
   name: string
@@ -84,18 +121,40 @@ export interface ModelInput {
   price_out_per_mtok?: number
 }
 
+export type BudgetPeriod = 'monthly' | 'daily' | 'total'
+
 export interface VKeyRow {
   app_name: string
   key_prefix: string
   enabled: boolean
+  budget_usd: number
+  budget_period: BudgetPeriod
+  rpm_limit: number
   created_at: number
   last_used_at: number
+}
+
+export interface VKeyCreateInput {
+  app_name: string
+  budget_usd?: number
+  budget_period?: BudgetPeriod
+  rpm_limit?: number
+}
+
+export interface VKeyLimitsInput {
+  app_name: string
+  budget_usd: number
+  budget_period: BudgetPeriod
+  rpm_limit: number
 }
 
 export interface VKeyCreated {
   app_name: string
   key: string
   key_prefix: string
+  budget_usd: number
+  budget_period: BudgetPeriod
+  rpm_limit: number
 }
 
 export interface Stats {
