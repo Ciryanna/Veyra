@@ -200,7 +200,7 @@ export function Segmented<T extends string>({
   return (
     <div
       role="group"
-      className="inline-flex items-center gap-0.5 rounded-md bg-[var(--e-subtle)] p-[3px]"
+      className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-md bg-[var(--e-subtle)] p-[3px]"
     >
       {options.map((opt) => {
         const active = value === opt.value
@@ -211,7 +211,7 @@ export function Segmented<T extends string>({
             aria-pressed={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              'h-7 rounded-[4px] px-3 text-[13px] font-medium transition-colors duration-150',
+              'h-7 shrink-0 rounded-[4px] px-3 text-[13px] font-medium transition-colors duration-150',
               active
                 ? 'bg-[var(--e-surface)] text-[var(--e-primary)] shadow-[var(--e-shadow-sm)]'
                 : 'text-[var(--e-muted)] hover:text-[var(--e-text)]',
