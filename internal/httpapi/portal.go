@@ -46,6 +46,7 @@ func (s *Server) portalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /portal/api/usage/export", authRead(s.portalUsageExport))
 	mux.HandleFunc("GET /portal/api/dimensions", authRead(s.portalListDimensions))
 	mux.HandleFunc("GET /portal/api/models", authRead(s.portalListAllowedModels))
+	mux.HandleFunc("GET /portal/api/catalog", authRead(s.portalGetCatalog))
 
 	mux.HandleFunc("GET /portal/api/vkeys", authRead(s.portalListVKeys))
 	mux.HandleFunc("POST /portal/api/vkeys", authWrite(s.portalCreateVKey))

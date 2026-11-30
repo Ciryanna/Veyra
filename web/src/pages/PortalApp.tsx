@@ -3,7 +3,7 @@ import {
   ApiError,
   downloadPortalUsageCSV,
   portalApi,
-  type PortalAllowedModelsResp,
+  type CatalogResp,
   type PortalDimensionRow,
   type PortalLoginResp,
   type PortalMeResp,
@@ -44,6 +44,7 @@ import {
   Toast,
   type BadgeTone,
 } from '../components/ui'
+import ModelCatalogView from '../components/ModelCatalogView'
 import { VeyraLogo } from '../components/VeyraLogo'
 import { cn, fmtMs, fmtNum, fmtTime, fmtTokens, fmtUSD } from '../lib/utils'
 
@@ -1247,33 +1248,23 @@ function PortalModelsTab({
   onError: (e: unknown) => void
   onNotify: (msg: string) => void
 }) {
-  const [data, setData] = useState<PortalAllowedModelsResp | null>(null)
-  const [copiedId, setCopiedId] = useState('')
+  const [data, setData] = useState<CatalogResp | null>(null)
 
   useEffect(() => {
-    portalApi<PortalAllowedModelsResp>('GET', '/portal/api/models')
+    portalApi<CatalogResp>('GET', '/portal/api/catalog')
       .then(setData)
       .catch(onError)
   }, [onError])
-
-  function copyModel(id: string) {
-    navigator.clipboard?.writeText(id)
-    setCopiedId(id)
-    onNotify(`已复制模型名：${id}`)
-    setTimeout(() => setCopiedId(''), 1500)
-  }
 
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-bold tracking-tight text-[var(--e-text)]">可用模型与路由</h1>
+          <h1 className="text-[22px] font-bold tracking-tight text-[var(--e-text)]">模型目录</h1>
           <p className="mt-0.5 text-[13px] text-[var(--e-muted)]">
-            展示超管为 <span className="font-mono font-medium">{team.name}</span> 放行的模型标识，可直接填入 SDK 的{' '}
-            <code className="rounded bg-[var(--e-subtle)] px-1 py-0.5 font-mono text-[12px]">
-              model
-            </code>{' '}
-            字段。
+            以模型为中心展示可调用入口。下方标识可直接填入 SDK 的{' '}
+            <code className="rounded bg-[var(--e-subtle)] px-1 py-0.5 font-mono text-[12px]">model</code>{' '}
+            字段；仅展示超管为 <span className="font-mono font-medium">{team.name}</span> 放行的模型。
           </p>
         </div>
         {data && (
@@ -1283,89 +1274,7 @@ function PortalModelsTab({
         )}
       </div>
 
-      {data && data.routes.length > 0 && (
-        <Card className="p-4">
-          <h2 className="mb-3 text-[15px] font-semibold">虚拟路由</h2>
-          <div className="e-table-wrap">
-            <table className="e-table">
-              <thead>
-                <tr>
-                  <th>路由名（model 参数）</th>
-                  <th>协议</th>
-                  <th>策略</th>
-                  <th>说明</th>
-                  <th className="num">复制</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.routes.map((rt) => (
-                  <tr key={rt.name}>
-                    <td className="font-mono text-[13px] font-semibold text-[var(--e-primary)]">
-                      {rt.name}
-                    </td>
-                    <td>
-                      <Badge tone="outline">{rt.kind}</Badge>
-                    </td>
-                    <td className="text-[13px] text-[var(--e-muted)]">
-                      {rt.strategy === 'weighted' ? '加权分流' : '优先级降级'}
-                    </td>
-                    <td className="text-[13px] text-[var(--e-muted)]">{rt.description || '—'}</td>
-                    <td className="num">
-                      <Button size="sm" variant="ghost" onClick={() => copyModel(rt.name)}>
-                        {copiedId === rt.name ? <IconCheck size={14} /> : <IconCopy size={14} />}
-                        <span>{copiedId === rt.name ? '已复制' : '复制'}</span>
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
-
-      <Card className="p-4">
-        <h2 className="mb-3 text-[15px] font-semibold">直连白名单模型</h2>
-        {!data || data.models.length === 0 ? (
-          <EmptyState title="暂无可用的直连模型" description="请联系管理员在超管控制台放行模型。" />
-        ) : (
-          <div className="e-table-wrap">
-            <table className="e-table">
-              <thead>
-                <tr>
-                  <th>模型标识（model 参数）</th>
-                  <th>协议</th>
-                  <th className="num">输入单价（$/Mtok）</th>
-                  <th className="num">输出单价（$/Mtok）</th>
-                  <th className="num">复制</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.models.map((m) => (
-                  <tr key={m.id}>
-                    <td className="font-mono text-[13px] font-medium">{m.id}</td>
-                    <td>
-                      <Badge tone="outline">{m.kind}</Badge>
-                    </td>
-                    <td className="num font-mono text-[13px]">
-                      {m.price_in_usd_per_mtok > 0 ? `$${m.price_in_usd_per_mtok}` : '—'}
-                    </td>
-                    <td className="num font-mono text-[13px]">
-                      {m.price_out_usd_per_mtok > 0 ? `$${m.price_out_usd_per_mtok}` : '—'}
-                    </td>
-                    <td className="num">
-                      <Button size="sm" variant="ghost" onClick={() => copyModel(m.id)}>
-                        {copiedId === m.id ? <IconCheck size={14} /> : <IconCopy size={14} />}
-                        <span>{copiedId === m.id ? '已复制' : '复制'}</span>
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Card>
+      <ModelCatalogView data={data} onNotify={onNotify} />
     </div>
   )
 }

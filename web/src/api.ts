@@ -190,6 +190,68 @@ export interface ModelInput {
   price_out_per_mtok?: number
 }
 
+export type CatalogStatus = 'ok' | 'disabled' | 'missing'
+
+export interface CatalogTarget {
+  provider: string
+  model: string
+  priority: number
+  weight: number
+  enabled: boolean
+  available: boolean
+}
+
+export interface CatalogEntry {
+  kind: 'route' | 'direct'
+  id: string
+  protocol?: string
+  strategy?: RouteStrategy
+  description?: string
+  provider?: string
+  model?: string
+  price_in_usd_per_mtok?: number
+  price_out_usd_per_mtok?: number
+  enabled: boolean
+  status: CatalogStatus
+  upstream_model?: string
+  node_id?: string
+  node_name?: string
+  targets?: CatalogTarget[]
+}
+
+export interface CatalogModel {
+  id: number
+  slug: string
+  name: string
+  vendor: string
+  description: string
+  enabled: boolean
+  sort_order: number
+  entries: CatalogEntry[]
+}
+
+export interface CatalogResp {
+  restricted: boolean
+  models: CatalogModel[]
+  unassigned: CatalogEntry[]
+}
+
+export interface CatalogModelInput {
+  slug: string
+  name: string
+  vendor?: string
+  description?: string
+  enabled?: boolean
+  sort_order?: number
+  entries: Array<{ kind: 'route' | 'direct'; ref: string }>
+}
+
+export const listCatalog = () => api<CatalogResp>('GET', '/admin/api/catalog')
+export const putCatalogModel = (body: CatalogModelInput) =>
+  api<{ ok: boolean; slug: string; entries: number }>('PUT', '/admin/api/catalog', body)
+export const deleteCatalogModel = (slug: string) =>
+  api<{ ok: boolean }>('DELETE', `/admin/api/catalog?slug=${encodeURIComponent(slug)}`)
+
 export type BudgetPeriod = 'daily' | 'weekly' | 'monthly' | 'total'
 
 export type RouteStrategy = 'priority' | 'weighted'
