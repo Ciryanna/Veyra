@@ -511,6 +511,7 @@ func (s *Store) allVKeySpentSince(ctx context.Context, now time.Time) (map[int64
 			COALESCE(SUM(CASE WHEN created_at >= ? THEN cost_nano ELSE 0 END), 0),
 			COALESCE(SUM(cost_nano), 0)
 		FROM usage_events
+		WHERE vkey_id IS NOT NULL
 		GROUP BY vkey_id`,
 		dayStart, weekStart, monthStart)
 	if err != nil {

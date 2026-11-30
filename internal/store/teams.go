@@ -337,16 +337,16 @@ func (s *Store) TeamCostSince(ctx context.Context, teamID, since int64) (int64, 
 		err = s.q.QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(e.cost_nano), 0)
 			FROM usage_events e
-			JOIN vkeys v ON v.id = e.vkey_id
-			WHERE v.team_id = ? AND e.created_at >= ?`,
+			LEFT JOIN vkeys v ON v.id = e.vkey_id
+			WHERE COALESCE(v.team_id, e.team_id) = ? AND e.created_at >= ?`,
 			teamID, since,
 		).Scan(&total)
 	} else {
 		err = s.q.QueryRowContext(ctx, `
 			SELECT COALESCE(SUM(e.cost_nano), 0)
 			FROM usage_events e
-			JOIN vkeys v ON v.id = e.vkey_id
-			WHERE v.team_id = ?`,
+			LEFT JOIN vkeys v ON v.id = e.vkey_id
+			WHERE COALESCE(v.team_id, e.team_id) = ?`,
 			teamID,
 		).Scan(&total)
 	}
@@ -369,8 +369,8 @@ func (s *Store) TeamSpentBudgets(ctx context.Context, teamID int64, now time.Tim
 			COALESCE(SUM(CASE WHEN e.created_at >= ? THEN e.cost_nano ELSE 0 END), 0),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		WHERE v.team_id = ?`,
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		WHERE COALESCE(v.team_id, e.team_id) = ?`,
 		dayStart, weekStart, monthStart, teamID,
 	).Scan(&b.DailyNano, &b.WeeklyNano, &b.MonthlyNano, &b.TotalNano)
 	if err != nil {

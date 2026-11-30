@@ -71,10 +71,24 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
 
 	insertCore := func(q querier) (int64, error) {
 		res, err := q.ExecContext(ctx, `
-			INSERT INTO usage_events (vkey_id, provider_id, model, endpoint,
-				input_tokens, output_tokens, status_code, duration_ms, cost_nano, error_msg, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			e.VKeyID, providerID, e.Model, e.Endpoint,
+			INSERT INTO usage_events (
+				vkey_id, vkey_name, team_id, team_name,
+				provider_id, provider_name,
+				model, endpoint, input_tokens, output_tokens,
+				status_code, duration_ms, cost_nano, error_msg, created_at
+			)
+			VALUES (
+				(SELECT id FROM vkeys WHERE id = ?),
+				COALESCE((SELECT app_name FROM vkeys WHERE id = ?), ''),
+				(SELECT team_id FROM vkeys WHERE id = ?),
+				COALESCE((SELECT t.name FROM vkeys v JOIN teams t ON t.id = v.team_id WHERE v.id = ?), ''),
+				(SELECT id FROM providers WHERE id = ?),
+				COALESCE((SELECT name FROM providers WHERE id = ?), ''),
+				?, ?, ?, ?, ?, ?, ?, ?, ?
+			)`,
+			e.VKeyID, e.VKeyID, e.VKeyID, e.VKeyID,
+			providerID, providerID,
+			e.Model, e.Endpoint,
 			e.InputTokens, e.OutputTokens, e.StatusCode, e.DurationMs, e.CostNano, e.ErrorMsg, e.CreatedAt)
 		if err != nil {
 			return 0, fmt.Errorf("落 usage_events: %w", err)
@@ -132,16 +146,17 @@ func (s *Store) UsageByVKeyFiltered(ctx context.Context, since, until int64, tea
 }
 
 func (s *Store) UsageByVKeyWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
+	const labelExpr = `COALESCE(NULLIF(v.app_name, ''), NULLIF(e.vkey_name, ''), '(已删Key)')`
 	return usageAggregate(ctx, s.q, `
-		SELECT v.app_name AS agg_label, COUNT(*) AS requests,
+		SELECT `+labelExpr+` AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id`, nil, f,
-		"GROUP BY v.app_name ORDER BY requests DESC")
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)`, nil, f,
+		"GROUP BY "+labelExpr+" ORDER BY requests DESC")
 }
 
 // UsageByTeam 按团队聚合。
@@ -150,16 +165,17 @@ func (s *Store) UsageByTeam(ctx context.Context, since, until int64, teamFilter 
 }
 
 func (s *Store) UsageByTeamWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
+	const labelExpr = `COALESCE(NULLIF(t.name, ''), NULLIF(e.team_name, ''), '` + UngroupedTeamLabel + `')`
 	return usageAggregate(ctx, s.q, `
-		SELECT COALESCE(t.name, '`+UngroupedTeamLabel+`') AS agg_label, COUNT(*) AS requests,
+		SELECT `+labelExpr+` AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id`, nil, f,
-		"GROUP BY COALESCE(t.name, '"+UngroupedTeamLabel+"') ORDER BY requests DESC")
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)`, nil, f,
+		"GROUP BY "+labelExpr+" ORDER BY requests DESC")
 }
 
 // UsageByProvider 按上游聚合，since/until 为 Unix 毫秒（0 = 不限）。
@@ -173,17 +189,18 @@ func (s *Store) UsageByProviderFiltered(ctx context.Context, since, until int64,
 }
 
 func (s *Store) UsageByProviderWithFilter(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
+	const labelExpr = `COALESCE(NULLIF(p.name, ''), NULLIF(e.provider_name, ''), '(未路由)')`
 	return usageAggregate(ctx, s.q, `
-		SELECT COALESCE(p.name, '(未路由)') AS agg_label, COUNT(*) AS requests,
+		SELECT `+labelExpr+` AS agg_label, COUNT(*) AS requests,
 			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)
 		LEFT JOIN providers p ON p.id = e.provider_id`, nil, f,
-		"GROUP BY COALESCE(p.name, '(未路由)') ORDER BY requests DESC")
+		"GROUP BY "+labelExpr+" ORDER BY requests DESC")
 }
 
 // UsageByDimension 按指定的自定义登记维度聚合用量（未带该请求头的调用归为 "(未标记)"，
@@ -197,8 +214,8 @@ func (s *Store) UsageByDimension(ctx context.Context, dimKey string, f UsageFilt
 			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)
 		LEFT JOIN usage_event_tags tg ON tg.event_id = e.id AND tg.dim_key = ?`, []any{key}, f,
 		"GROUP BY COALESCE(tg.dim_value, '"+UntaggedDimensionLabel+"') ORDER BY requests DESC")
 }
@@ -217,9 +234,9 @@ func appendUsageFilters(f UsageFilter) (string, []any) {
 	switch strings.TrimSpace(f.Team) {
 	case "":
 	case UngroupedTeamFilter:
-		conds = append(conds, "v.team_id IS NULL")
+		conds = append(conds, "COALESCE(v.team_id, e.team_id) IS NULL AND e.team_name = ''")
 	default:
-		conds = append(conds, "t.name = ?")
+		conds = append(conds, "COALESCE(NULLIF(t.name, ''), e.team_name) = ?")
 		args = append(args, strings.TrimSpace(f.Team))
 	}
 	if dk := strings.ToLower(strings.TrimSpace(f.DimKey)); dk != "" {
@@ -313,12 +330,14 @@ func (s *Store) ListUsageEventsFiltered(ctx context.Context, since, until int64,
 func (s *Store) ListUsageEventsWithFilter(ctx context.Context, f UsageFilter) ([]UsageDetail, error) {
 	where, args := appendUsageFilters(f)
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT e.id, e.created_at, v.app_name, COALESCE(p.name, ''),
+		SELECT e.id, e.created_at,
+			COALESCE(NULLIF(v.app_name, ''), e.vkey_name, ''),
+			COALESCE(NULLIF(p.name, ''), e.provider_name, ''),
 			e.model, e.endpoint, e.input_tokens, e.output_tokens,
 			e.status_code, e.duration_ms, e.cost_nano, COALESCE(e.error_msg, '')
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)
 		LEFT JOIN providers p ON p.id = e.provider_id`+where+`
 		ORDER BY e.created_at DESC, e.id DESC`, args...)
 	if err != nil {

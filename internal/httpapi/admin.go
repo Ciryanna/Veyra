@@ -943,7 +943,11 @@ func (s *Server) adminDeleteVKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.st.DeleteVKey(r.Context(), app); err != nil {
-		s.writeAPIError(w, 404, "vkey_not_found", err.Error())
+		if errors.Is(err, store.ErrVKeyNotFound) {
+			s.writeAPIError(w, 404, "vkey_not_found", err.Error())
+			return
+		}
+		s.writeAPIError(w, 500, "delete_vkey", err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
