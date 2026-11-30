@@ -221,6 +221,11 @@ export default function ModelCatalogView({
                     <code className="font-mono">{m.slug}</code>
                     {m.description ? ` · ${m.description}` : ''}
                   </div>
+                  {(m.price_in_usd_per_mtok || m.price_out_usd_per_mtok) && (
+                    <div className="mt-1 font-mono text-[12px] font-medium text-[var(--e-text)]">
+                      输入 {fmtPrice(m.price_in_usd_per_mtok)}/Mtok · 输出 {fmtPrice(m.price_out_usd_per_mtok)}/Mtok
+                    </div>
+                  )}
                 </div>
                 {admin && (onEdit || onDelete) && (
                   <div className="flex shrink-0 gap-1.5">

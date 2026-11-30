@@ -79,7 +79,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	resp, chosen, err := s.executePlan(r.Context(), plan, buildSpec)
 	ev.ProviderID = chosen.Provider.ID
-	ev.PriceInNano, ev.PriceOutNano = chosen.Model.PriceInNano, chosen.Model.PriceOutNano
+	ev.CatalogSlug, ev.PriceInNano, ev.PriceOutNano = plan.catalogSlug, plan.priceIn, plan.priceOut
+	if ev.PriceInNano == 0 && ev.PriceOutNano == 0 {
+		// 未归类目录模型：回退 provider 侧模型单价，保证未配置价格的模型仍可记账。
+		ev.PriceInNano, ev.PriceOutNano = chosen.Model.PriceInNano, chosen.Model.PriceOutNano
+	}
 	if err != nil {
 		s.writeUpstreamError(w, r, &ev, start, err)
 		return

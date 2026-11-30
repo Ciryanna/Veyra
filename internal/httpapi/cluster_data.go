@@ -32,6 +32,7 @@ type runtimeData interface {
 	ListProviders(ctx context.Context) ([]store.Provider, error)
 	GetModel(ctx context.Context, providerName, modelName string) (store.Model, error)
 	ListModels(ctx context.Context) ([]store.Model, error)
+	ListCatalogModels(ctx context.Context) ([]store.CatalogModel, error)
 	ListEnabledDimensionKeys(ctx context.Context) (map[string]bool, error)
 	InsertUsageEvent(ctx context.Context, ev store.UsageEvent) error
 
@@ -85,6 +86,9 @@ func (h *hubData) GetModel(ctx context.Context, providerName, modelName string) 
 }
 func (h *hubData) ListModels(ctx context.Context) ([]store.Model, error) {
 	return h.st.ListModels(ctx)
+}
+func (h *hubData) ListCatalogModels(ctx context.Context) ([]store.CatalogModel, error) {
+	return h.st.ListCatalogModels(ctx)
 }
 func (h *hubData) ListEnabledDimensionKeys(ctx context.Context) (map[string]bool, error) {
 	return h.st.ListEnabledDimensionKeys(ctx)
@@ -513,6 +517,14 @@ func (w *WorkerRuntime) ListModels(_ context.Context) ([]store.Model, error) {
 		return nil, err
 	}
 	return c.raw.Models, nil
+}
+
+func (w *WorkerRuntime) ListCatalogModels(_ context.Context) ([]store.CatalogModel, error) {
+	c, err := w.loadSnap()
+	if err != nil {
+		return nil, err
+	}
+	return c.raw.CatalogModels, nil
 }
 
 func (w *WorkerRuntime) ListEnabledDimensionKeys(_ context.Context) (map[string]bool, error) {

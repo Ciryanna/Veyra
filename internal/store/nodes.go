@@ -64,6 +64,7 @@ type ClusterSnapshot struct {
 	TeamSpent            map[int64]VKeyBudgets       `json:"team_spent"`
 	Providers            []Provider                  `json:"providers"`
 	Models               []Model                     `json:"models"`
+	CatalogModels        []CatalogModel              `json:"catalog_models"`
 	Routes               []Route                     `json:"routes"`
 	RouteCandidates      map[int64][]ResolvedCandidate `json:"route_candidates"`
 	EnabledDimensionKeys map[string]bool             `json:"enabled_dimension_keys"`
@@ -483,6 +484,10 @@ func (s *Store) BuildClusterSnapshot(ctx context.Context, targetNodeID string) (
 	if dimKeys == nil {
 		dimKeys = map[string]bool{}
 	}
+	catalogModels, err := s.ListCatalogModels(ctx)
+	if err != nil {
+		return ClusterSnapshot{}, err
+	}
 
 	return ClusterSnapshot{
 		GeneratedAt:          now.UnixMilli(),
@@ -494,6 +499,7 @@ func (s *Store) BuildClusterSnapshot(ctx context.Context, targetNodeID string) (
 		TeamSpent:            teamSpent,
 		Providers:            enabledProviders,
 		Models:               enabledModels,
+		CatalogModels:        catalogModels,
 		Routes:               routes,
 		RouteCandidates:      routeCands,
 		EnabledDimensionKeys: dimKeys,

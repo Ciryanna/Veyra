@@ -61,7 +61,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}, nil
 	})
 	ev.ProviderID = chosen.Provider.ID
-	ev.PriceInNano, ev.PriceOutNano = chosen.Model.PriceInNano, chosen.Model.PriceOutNano
+	ev.CatalogSlug, ev.PriceInNano, ev.PriceOutNano = plan.catalogSlug, plan.priceIn, plan.priceOut
+	if ev.PriceInNano == 0 && ev.PriceOutNano == 0 {
+		ev.PriceInNano, ev.PriceOutNano = chosen.Model.PriceInNano, chosen.Model.PriceOutNano
+	}
 	if err != nil {
 		s.writeUpstreamError(w, r, &ev, start, err)
 		return

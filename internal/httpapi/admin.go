@@ -1060,6 +1060,8 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 		rows, err = s.st.UsageByVKeyWithFilter(r.Context(), f)
 	case by == "provider":
 		rows, err = s.st.UsageByProviderWithFilter(r.Context(), f)
+	case by == "model":
+		rows, err = s.st.UsageByCatalogModel(r.Context(), f)
 	case strings.HasPrefix(by, "dim:"):
 		dimKey := strings.TrimSpace(strings.TrimPrefix(by, "dim:"))
 		if dimKey == "" {
@@ -1068,7 +1070,7 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 		}
 		rows, err = s.st.UsageByDimension(r.Context(), dimKey, f)
 	default:
-		s.writeAPIError(w, 400, "invalid_by", "by 只接受 team、vkey、provider 或 dim:<key>")
+		s.writeAPIError(w, 400, "invalid_by", "by 只接受 team、vkey、model、provider 或 dim:<key>")
 		return
 	}
 	if err != nil {

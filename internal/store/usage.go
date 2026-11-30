@@ -43,6 +43,9 @@ type UsageEvent struct {
 	// AppName 是运行时携带的展示字段（httpapi 业务日志用），不落库。
 	AppName string `json:"-"`
 
+	// CatalogSlug 是本次调用归属的目录模型标识（模型级计费维度），落库供按模型聚合。
+	CatalogSlug string `json:"-"`
+
 	// PriceInNano/PriceOutNano 是运行时携带的计费单价，不落库。
 	PriceInNano  int64 `json:"-"`
 	PriceOutNano int64 `json:"-"`
@@ -74,7 +77,7 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
 			INSERT INTO usage_events (
 				vkey_id, vkey_name, team_id, team_name,
 				provider_id, provider_name,
-				model, endpoint, input_tokens, output_tokens,
+				model, catalog_slug, endpoint, input_tokens, output_tokens,
 				status_code, duration_ms, cost_nano, error_msg, created_at
 			)
 			VALUES (
@@ -84,11 +87,11 @@ func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
 				COALESCE((SELECT t.name FROM vkeys v JOIN teams t ON t.id = v.team_id WHERE v.id = ?), ''),
 				(SELECT id FROM providers WHERE id = ?),
 				COALESCE((SELECT name FROM providers WHERE id = ?), ''),
-				?, ?, ?, ?, ?, ?, ?, ?, ?
+				?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 			)`,
 			e.VKeyID, e.VKeyID, e.VKeyID, e.VKeyID,
 			providerID, providerID,
-			e.Model, e.Endpoint,
+			e.Model, e.CatalogSlug, e.Endpoint,
 			e.InputTokens, e.OutputTokens, e.StatusCode, e.DurationMs, e.CostNano, e.ErrorMsg, e.CreatedAt)
 		if err != nil {
 			return 0, fmt.Errorf("落 usage_events: %w", err)
@@ -218,6 +221,21 @@ func (s *Store) UsageByDimension(ctx context.Context, dimKey string, f UsageFilt
 		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)
 		LEFT JOIN usage_event_tags tg ON tg.event_id = e.id AND tg.dim_key = ?`, []any{key}, f,
 		"GROUP BY COALESCE(tg.dim_value, '"+UntaggedDimensionLabel+"') ORDER BY requests DESC")
+}
+
+// UsageByCatalogModel 按目录模型聚合用量（模型级计费维度；未归类的调用归为 "(未归类)"）。
+func (s *Store) UsageByCatalogModel(ctx context.Context, f UsageFilter) ([]UsageRow, error) {
+	const labelExpr = `COALESCE(NULLIF(e.catalog_slug, ''), '(未归类)')`
+	return usageAggregate(ctx, s.q, `
+		SELECT `+labelExpr+` AS agg_label, COUNT(*) AS requests,
+			COALESCE(SUM(e.input_tokens), 0), COALESCE(SUM(e.output_tokens), 0),
+			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
+			CAST(COALESCE(AVG(e.duration_ms), 0) AS INTEGER),
+			COALESCE(SUM(e.cost_nano), 0)
+		FROM usage_events e
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)`, nil, f,
+		"GROUP BY "+labelExpr+" ORDER BY requests DESC")
 }
 
 func appendUsageFilters(f UsageFilter) (string, []any) {

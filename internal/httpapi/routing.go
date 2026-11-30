@@ -22,12 +22,20 @@ type resolvedPlan struct {
 	isRoute    bool
 	routeName  string
 	candidates []store.ResolvedCandidate
+	// catalogSlug / priceIn / priceOut 是本次调用归属的目录模型与模型级计费单价；
+	// 未归类到目录模型的调用按 provider 侧模型单价计费（向后兼容）。
+	catalogSlug string
+	priceIn     int64
+	priceOut    int64
 }
 
 // resolveTargets 是所有推理端点的统一准入与路由解析入口：
 //  1. 先查虚拟路由（routes 表）：命中后校验团队权限与协议匹配，按 priority 或 weighted 排列候选。
 //  2. 未命中路由再按 "provider/model"（或 gemini/systemone 唯一 provider）直连解析，
 //     严格校验团队权限与 Provider 模型白名单（未登记或已禁用的模型一律 403 model_not_allowed）。
+//
+// 计费统一按模型目录：命中目录模型（路由或直连归属同一模型）后采用模型级标准价并记录 catalog_slug；
+// 未归类的调用回退 provider 侧模型单价。
 func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedModel, requiredKind string, allowSoleKind bool) (*resolvedPlan, *apiErr) {
 	reqModel := strings.TrimSpace(requestedModel)
 	if reqModel == "" {
@@ -72,7 +80,9 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 		if route.Strategy == "weighted" {
 			cands = orderWeightedCandidates(cands)
 		}
-		return &resolvedPlan{isRoute: true, routeName: route.Name, candidates: cands}, nil
+		plan := &resolvedPlan{isRoute: true, routeName: route.Name, candidates: cands}
+		s.applyCatalogPricing(ctx, plan, route.Name)
+		return plan, nil
 	}
 	if !errors.Is(err, store.ErrRouteNotFound) {
 		return nil, &apiErr{status: http.StatusInternalServerError, code: "route_lookup_failed", msg: err.Error()}
@@ -157,12 +167,41 @@ func (s *Server) resolveTargets(ctx context.Context, vk store.VKey, requestedMod
 		return nil, &apiErr{status: http.StatusInternalServerError, code: "model_lookup_failed", msg: err.Error()}
 	}
 
-	return &resolvedPlan{
+	plan := &resolvedPlan{
 		isRoute: false,
 		candidates: []store.ResolvedCandidate{
 			{Provider: p, Model: mm, Priority: 1, Weight: 1},
 		},
-	}, nil
+	}
+	s.applyCatalogPricing(ctx, plan, reqModel)
+	return plan, nil
+}
+
+// applyCatalogPricing 查找本次调用归属的目录模型并覆写模型级标准价。
+// 命中目录模型条目（路由名或 provider/model 直连）即采用其价格；未命中时保留候选模型单价。
+func (s *Server) applyCatalogPricing(ctx context.Context, plan *resolvedPlan, ref string) {
+	cms, err := s.data.ListCatalogModels(ctx)
+	if err != nil {
+		return
+	}
+	var cm *store.CatalogModel
+	for i := range cms {
+		for _, e := range cms[i].Entries {
+			if e.Ref == ref {
+				cm = &cms[i]
+				break
+			}
+		}
+		if cm != nil {
+			break
+		}
+	}
+	if cm == nil {
+		return
+	}
+	plan.catalogSlug = cm.Slug
+	plan.priceIn = cm.PriceInNano
+	plan.priceOut = cm.PriceOutNano
 }
 
 // orderWeightedCandidates 按候选权重进行无放回加权随机排序：

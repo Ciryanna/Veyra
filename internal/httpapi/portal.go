@@ -384,6 +384,8 @@ func (s *Server) portalUsage(w http.ResponseWriter, r *http.Request) {
 		rows, err = s.st.UsageByVKeyWithFilter(r.Context(), filter)
 	case by == "provider":
 		rows, err = s.st.UsageByProviderWithFilter(r.Context(), filter)
+	case by == "model":
+		rows, err = s.st.UsageByCatalogModel(r.Context(), filter)
 	case strings.HasPrefix(by, "dim:"):
 		dk := strings.TrimSpace(strings.TrimPrefix(by, "dim:"))
 		if dk == "" {
@@ -392,7 +394,7 @@ func (s *Server) portalUsage(w http.ResponseWriter, r *http.Request) {
 		}
 		rows, err = s.st.UsageByDimension(r.Context(), dk, filter)
 	default:
-		s.writeAPIError(w, http.StatusBadRequest, "invalid_by", "by 只支持 vkey|provider|dim:<key>")
+		s.writeAPIError(w, http.StatusBadRequest, "invalid_by", "by 只支持 vkey|model|provider|dim:<key>")
 		return
 	}
 	if err != nil {
