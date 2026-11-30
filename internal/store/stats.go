@@ -34,11 +34,11 @@ func (s *Store) StatsWithFilter(ctx context.Context, f UsageFilter) (Stats, erro
 			COALESCE(SUM(e.input_tokens), 0),
 			COALESCE(SUM(e.output_tokens), 0),
 			COALESCE(SUM(CASE WHEN e.status_code = 0 OR e.status_code >= 400 THEN 1 ELSE 0 END), 0),
-			COUNT(DISTINCT e.vkey_id),
+			COUNT(DISTINCT COALESCE(NULLIF(v.app_name, ''), NULLIF(e.vkey_name, ''), CAST(e.vkey_id AS TEXT))),
 			COALESCE(SUM(e.cost_nano), 0)
 		FROM usage_events e
-		JOIN vkeys v ON v.id = e.vkey_id
-		LEFT JOIN teams t ON t.id = v.team_id`+where, args...,
+		LEFT JOIN vkeys v ON v.id = e.vkey_id
+		LEFT JOIN teams t ON t.id = COALESCE(v.team_id, e.team_id)`+where, args...,
 	).Scan(&st.Requests, &st.InputTok, &st.OutputTok, &st.Errors, &st.ActiveApps, &st.CostNano)
 	if err != nil {
 		return Stats{}, fmt.Errorf("聚合 stats: %w", err)
