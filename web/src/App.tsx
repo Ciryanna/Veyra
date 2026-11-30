@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { ApiError, clearToken, fetchSurface, getToken, setToken, type SurfaceInfo } from './api'
 import {
   IconChart,
+  IconLayers,
   IconLock,
   IconLogOut,
   IconMoon,
@@ -14,6 +15,7 @@ import {
 } from './components/icons'
 import { Alert, Button, Card, Field, Input, Toast } from './components/ui'
 import { VeyraLogo } from './components/VeyraLogo'
+import Catalog from './pages/Catalog'
 import Dashboard from './pages/Dashboard'
 import Dimensions from './pages/Dimensions'
 import Nodes from './pages/Nodes'
@@ -23,10 +25,11 @@ import Routes from './pages/Routes'
 import VKeys from './pages/VKeys'
 import { cn } from './lib/utils'
 
-type Tab = 'dashboard' | 'nodes' | 'vkeys' | 'providers' | 'routes' | 'dimensions'
+type Tab = 'dashboard' | 'catalog' | 'nodes' | 'vkeys' | 'providers' | 'routes' | 'dimensions'
 
 const TABS: Array<{ id: Tab; label: string; mobileLabel: string; icon: typeof IconChart }> = [
   { id: 'dashboard', label: '用量总览', mobileLabel: '总览', icon: IconChart },
+  { id: 'catalog', label: '模型目录', mobileLabel: '目录', icon: IconLayers },
   { id: 'nodes', label: '集群节点', mobileLabel: '节点', icon: IconNetwork },
   { id: 'vkeys', label: '团队与 Key', mobileLabel: '团队', icon: IconUsers },
   { id: 'providers', label: 'Providers', mobileLabel: '上游', icon: IconServer },
@@ -334,7 +337,7 @@ export default function App() {
 
         <nav
           aria-label="移动端导航"
-          className="grid grid-cols-6 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
+          className="grid grid-cols-7 gap-0.5 border-t border-[var(--e-border)] px-1.5 py-1.5"
         >
           {TABS.map((t) => {
             const Icon = t.icon
@@ -387,6 +390,7 @@ export default function App() {
             />
           )}
           {tab === 'nodes' && <Nodes onError={onApiError} onNotify={onNotify} />}
+          {tab === 'catalog' && <Catalog onError={onApiError} onNotify={onNotify} />}
           {tab === 'vkeys' && (
             <VKeys
               onError={onApiError}

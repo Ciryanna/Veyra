@@ -83,6 +83,9 @@ func (s *Server) adminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/api/nodes/rotate-token", wrap(s.adminRotateNodeToken))
 	mux.HandleFunc("POST /admin/api/nodes/probe", wrap(s.adminProbeNodes))
 	mux.HandleFunc("DELETE /admin/api/nodes", wrap(s.adminDeleteNode))
+	mux.HandleFunc("GET /admin/api/catalog", wrap(s.adminGetCatalog))
+	mux.HandleFunc("PUT /admin/api/catalog", wrap(s.adminPutCatalogModel))
+	mux.HandleFunc("DELETE /admin/api/catalog", wrap(s.adminDeleteCatalogModel))
 }
 
 // ---- stats ----
