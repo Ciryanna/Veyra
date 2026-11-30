@@ -60,6 +60,8 @@ type catalogModelView struct {
 	Description string             `json:"description"`
 	Enabled     bool               `json:"enabled"`
 	SortOrder   int                `json:"sort_order"`
+	PriceIn     float64            `json:"price_in_usd_per_mtok"`
+	PriceOut    float64            `json:"price_out_usd_per_mtok"`
 	Entries     []catalogEntryView `json:"entries"`
 }
 
@@ -209,7 +211,9 @@ func (s *Server) buildCatalog(ctx context.Context, admin bool, acl store.VKey) (
 		view := catalogModelView{
 			ID: cm.ID, Slug: cm.Slug, Name: cm.Name, Vendor: cm.Vendor,
 			Description: cm.Description, Enabled: cm.Enabled, SortOrder: cm.SortOrder,
-			Entries: []catalogEntryView{},
+			PriceIn:     store.NanoToUSD(cm.PriceInNano * 1e6),
+			PriceOut:    store.NanoToUSD(cm.PriceOutNano * 1e6),
+			Entries:     []catalogEntryView{},
 		}
 		for _, e := range cm.Entries {
 			ev := resolve(e.Kind, e.Ref)
@@ -276,6 +280,8 @@ func (s *Server) adminPutCatalogModel(w http.ResponseWriter, r *http.Request) {
 		Description string               `json:"description"`
 		Enabled     *bool                `json:"enabled"`
 		SortOrder   int                  `json:"sort_order"`
+		PriceIn     float64              `json:"price_in_per_mtok"`
+		PriceOut    float64              `json:"price_out_per_mtok"`
 		Entries     []store.CatalogEntry `json:"entries"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
@@ -324,13 +330,20 @@ func (s *Server) adminPutCatalogModel(w http.ResponseWriter, r *http.Request) {
 	}
 	cm, err := s.st.UpsertCatalogModel(r.Context(), store.CatalogModel{
 		Slug: req.Slug, Name: req.Name, Vendor: req.Vendor, Description: req.Description,
-		Enabled: enabled, SortOrder: req.SortOrder, Entries: req.Entries,
+		Enabled: enabled, SortOrder: req.SortOrder,
+		PriceInNano:  store.USDPerMtokToNano(req.PriceIn),
+		PriceOutNano: store.USDPerMtokToNano(req.PriceOut),
+		Entries:      req.Entries,
 	})
 	if err != nil {
 		s.writeAPIError(w, http.StatusBadRequest, "upsert_catalog_model", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "slug": cm.Slug, "entries": len(cm.Entries)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "slug": cm.Slug, "entries": len(cm.Entries),
+		"price_in_per_mtok":  store.NanoToUSD(cm.PriceInNano * 1e6),
+		"price_out_per_mtok": store.NanoToUSD(cm.PriceOutNano * 1e6),
+	})
 }
 
 func (s *Server) adminDeleteCatalogModel(w http.ResponseWriter, r *http.Request) {

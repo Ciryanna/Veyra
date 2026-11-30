@@ -465,7 +465,7 @@ function PortalOverviewTab({
   onNotify: (msg: string) => void
 }) {
   const [since, setSince] = useState('24h')
-  const [by, setBy] = useState<'vkey' | 'provider'>('vkey')
+  const [by, setBy] = useState<'vkey' | 'model' | 'provider'>('vkey')
   const [stats, setStats] = useState<Stats | null>(null)
   const [rows, setRows] = useState<UsageRow[]>([])
   const [loading, setLoading] = useState(false)
@@ -637,9 +637,10 @@ function PortalOverviewTab({
             value={by}
             options={[
               { value: 'vkey', label: '按应用 Key' },
+              { value: 'model', label: '按模型' },
               { value: 'provider', label: '按上游' },
             ]}
-            onChange={(v) => setBy(v as 'vkey' | 'provider')}
+            onChange={(v) => setBy(v as 'vkey' | 'model' | 'provider')}
           />
         </div>
 
@@ -650,7 +651,7 @@ function PortalOverviewTab({
             <table className="e-table">
               <thead>
                 <tr>
-                  <th>{by === 'vkey' ? '应用 Key' : '上游'}</th>
+                  <th>{by === 'vkey' ? '应用 Key' : by === 'model' ? '模型' : '上游'}</th>
                   <th className="num">请求数</th>
                   <th className="num">输入 tok</th>
                   <th className="num">输出 tok</th>

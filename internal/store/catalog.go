@@ -26,6 +26,7 @@ type CatalogEntry struct {
 }
 
 // CatalogModel 是模型目录中的一个「模型」：它下面挂着可以调用它的路由与直连。
+// PriceIn/PriceOut 是模型级标准计费单价（nanoUSD/token）：所有入口统一按此计价，不区分供应商与渠道。
 type CatalogModel struct {
 	ID          int64
 	Slug        string
@@ -34,9 +35,16 @@ type CatalogModel struct {
 	Description string
 	Enabled     bool
 	SortOrder   int
+	PriceInNano  int64
+	PriceOutNano int64
 	Entries     []CatalogEntry
 	CreatedAt   int64
 	UpdatedAt   int64
+}
+
+// CostFor 计算一次调用的模型级成本（nanoUSD）。
+func (m CatalogModel) CostFor(inputTokens, outputTokens int64) int64 {
+	return inputTokens*m.PriceInNano + outputTokens*m.PriceOutNano
 }
 
 // NormalizeCatalogSlug 校验并规范化目录模型标识。
@@ -97,13 +105,16 @@ func (s *Store) UpsertCatalogModel(ctx context.Context, m CatalogModel) (Catalog
 	var id int64
 	err = s.WithinTx(ctx, func(tx *Store) error {
 		if _, err := tx.q.ExecContext(ctx, `
-			INSERT INTO catalog_models (slug, name, vendor, description, enabled, sort_order, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO catalog_models (slug, name, vendor, description, enabled, sort_order, price_in_nano, price_out_nano, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(slug) DO UPDATE SET
 				name = excluded.name, vendor = excluded.vendor, description = excluded.description,
-				enabled = excluded.enabled, sort_order = excluded.sort_order, updated_at = excluded.updated_at`,
+				enabled = excluded.enabled, sort_order = excluded.sort_order,
+				price_in_nano = CASE WHEN excluded.price_in_nano > 0 THEN excluded.price_in_nano ELSE catalog_models.price_in_nano END,
+				price_out_nano = CASE WHEN excluded.price_out_nano > 0 THEN excluded.price_out_nano ELSE catalog_models.price_out_nano END,
+				updated_at = excluded.updated_at`,
 			slug, name, strings.TrimSpace(m.Vendor), strings.TrimSpace(m.Description),
-			boolInt(m.Enabled), m.SortOrder, now, now); err != nil {
+			boolInt(m.Enabled), m.SortOrder, m.PriceInNano, m.PriceOutNano, now, now); err != nil {
 			return fmt.Errorf("写入目录模型 %s: %w", slug, err)
 		}
 		if err := tx.q.QueryRowContext(ctx, `SELECT id FROM catalog_models WHERE slug = ?`, slug).Scan(&id); err != nil {
@@ -148,7 +159,7 @@ func (s *Store) GetCatalogModel(ctx context.Context, slug string) (CatalogModel,
 // ListCatalogModels 返回全部目录模型（含禁用）及其条目，按 sort_order、名称排序。
 func (s *Store) ListCatalogModels(ctx context.Context) ([]CatalogModel, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT id, slug, name, vendor, description, enabled, sort_order, created_at, updated_at
+		SELECT id, slug, name, vendor, description, enabled, sort_order, price_in_nano, price_out_nano, created_at, updated_at
 		FROM catalog_models ORDER BY sort_order ASC, name ASC, slug ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("列目录模型: %w", err)
@@ -157,7 +168,7 @@ func (s *Store) ListCatalogModels(ctx context.Context) ([]CatalogModel, error) {
 	for rows.Next() {
 		var m CatalogModel
 		var enabled int
-		if err := rows.Scan(&m.ID, &m.Slug, &m.Name, &m.Vendor, &m.Description, &enabled, &m.SortOrder, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.Slug, &m.Name, &m.Vendor, &m.Description, &enabled, &m.SortOrder, &m.PriceInNano, &m.PriceOutNano, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}

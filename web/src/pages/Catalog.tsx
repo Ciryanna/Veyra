@@ -34,6 +34,8 @@ interface FormState {
   description: string
   enabled: boolean
   sort_order: number
+  price_in: string
+  price_out: string
 }
 
 const EMPTY_FORM: FormState = {
@@ -43,6 +45,8 @@ const EMPTY_FORM: FormState = {
   description: '',
   enabled: true,
   sort_order: 0,
+  price_in: '',
+  price_out: '',
 }
 
 export default function Catalog({ onError, onNotify }: Props) {
@@ -114,6 +118,8 @@ export default function Catalog({ onError, onNotify }: Props) {
     setForm({
       slug: m.slug, name: m.name, vendor: m.vendor, description: m.description,
       enabled: m.enabled, sort_order: m.sort_order,
+      price_in: m.price_in_usd_per_mtok ? String(m.price_in_usd_per_mtok) : '',
+      price_out: m.price_out_usd_per_mtok ? String(m.price_out_usd_per_mtok) : '',
     })
     setSelected(new Set(m.entries.map((e) => `${e.kind}:${e.id}`)))
     setPickerQuery('')
@@ -149,10 +155,18 @@ export default function Catalog({ onError, onNotify }: Props) {
           seen.add(key)
         }
       }
+      const priceIn = form.price_in.trim() ? Number(form.price_in) : 0
+      const priceOut = form.price_out.trim() ? Number(form.price_out) : 0
+      if (!Number.isFinite(priceIn) || priceIn < 0 || !Number.isFinite(priceOut) || priceOut < 0) {
+        setErr('模型标准价必须为非负数字（USD / 百万 token）')
+        return
+      }
       await putCatalogModel({
         slug, name: form.name.trim(), vendor: form.vendor.trim(),
         description: form.description.trim(), enabled: form.enabled,
-        sort_order: form.sort_order, entries,
+        sort_order: form.sort_order,
+        price_in_per_mtok: priceIn, price_out_per_mtok: priceOut,
+        entries,
       })
       onNotify(`已保存模型目录 ${form.name.trim()} (${entries.length} 个入口)`)
       closeDrawer()
@@ -280,6 +294,22 @@ export default function Catalog({ onError, onNotify }: Props) {
                 type="number"
                 value={String(form.sort_order)}
                 onChange={(e) => setForm({ ...form, sort_order: Number(e.target.value) || 0 })}
+              />
+            </Field>
+            <Field label="模型标准价 · 输入（$/Mtok）" hint="按模型统一计费；留空或 0 保持原价">
+              <Input
+                value={form.price_in}
+                placeholder="0.27"
+                inputMode="decimal"
+                onChange={(e) => setForm({ ...form, price_in: e.target.value })}
+              />
+            </Field>
+            <Field label="模型标准价 · 输出（$/Mtok）" hint="USD / 百万 token；留空或 0 保持原价">
+              <Input
+                value={form.price_out}
+                placeholder="1.10"
+                inputMode="decimal"
+                onChange={(e) => setForm({ ...form, price_out: e.target.value })}
               />
             </Field>
           </div>

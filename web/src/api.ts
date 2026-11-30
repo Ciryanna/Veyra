@@ -227,6 +227,8 @@ export interface CatalogModel {
   description: string
   enabled: boolean
   sort_order: number
+  price_in_usd_per_mtok: number
+  price_out_usd_per_mtok: number
   entries: CatalogEntry[]
 }
 
@@ -243,6 +245,8 @@ export interface CatalogModelInput {
   description?: string
   enabled?: boolean
   sort_order?: number
+  price_in_per_mtok?: number
+  price_out_per_mtok?: number
   entries: Array<{ kind: 'route' | 'direct'; ref: string }>
 }
 

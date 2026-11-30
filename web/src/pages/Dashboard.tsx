@@ -40,7 +40,7 @@ const CHART_COLORS = [
   'var(--e-chart-8)',
 ]
 
-type UsageDim = 'team' | 'vkey' | 'provider'
+type UsageDim = 'team' | 'vkey' | 'model' | 'provider'
 type Metric = 'requests' | 'cost_usd' | 'total_tokens'
 
 export default function Dashboard({
@@ -173,7 +173,7 @@ export default function Dashboard({
     return fmtNum(v)
   }
 
-  const dimTitle = by === 'team' ? '团队' : by === 'vkey' ? '应用 Key' : '上游'
+  const dimTitle = by === 'team' ? '团队' : by === 'vkey' ? '应用 Key' : by === 'model' ? '模型' : '上游'
 
   return (
     <div className="flex flex-col gap-6">
@@ -323,6 +323,7 @@ export default function Dashboard({
             options={[
               { value: 'team', label: '按团队' },
               { value: 'vkey', label: '按应用 Key' },
+              { value: 'model', label: '按模型' },
               { value: 'provider', label: '按上游' },
             ]}
           />
